@@ -63,7 +63,7 @@ def main() -> int:
         # Some scripts are libraries (e.g. throttling_simulation_lib.py) — skip those
         is_main_script = "if __name__" in src or "def main(" in src
         if is_main_script and not uses_argparse and "argparse" not in src:
-            # Allow if the script just delegates to another (e.g. bam_generate.py)
+            # Allow if the script just delegates to bam_run.py
             if "from bam_run import" not in src:
                 # Not necessarily an error — just a finding
                 pass

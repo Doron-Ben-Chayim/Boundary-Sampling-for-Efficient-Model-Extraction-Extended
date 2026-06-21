@@ -59,7 +59,6 @@ bam/
 ├── scripts/                   # Thin wrappers (one per experiment family)
 │   ├── bam_cifar10.py             # Table 3 CIFAR-10 row (workshop's 56-line example)
 │   ├── bam_tabular.py             # Table 5 tabular
-│   ├── bam_generate.py            # Alias for bam_run.py
 │   ├── sweep_distillation.py      # Table 12 distillation (was 3 files)
 │   ├── sweep_gradient_reg.py      # Table 12 gradient reg (was 3 files)
 │   ├── sweep_smoothing.py         # Table 13 confidence masking (was 1 file)
@@ -261,75 +260,9 @@ paper scripts relied on for the large-scale Table 9 experiments:
 | Per-generation RAM/VRAM monitoring | `bam/storage.py::print_memory_stats` |
 | Resume from last completed generation | `bam/storage.py::find_last_completed_generation` |
 
-## Provenance audit — what's lifted vs invented
-
-**88% of the unified library (111/125 functions and classes) is byte-for-byte
-identical to the canonical paper-running scripts.** The MD5 hashes match what
-appears in `scripts/legacy/` (journal extension) or the workshop public repo.
-
-The remaining **14 functions are infrastructure/glue, not algorithm code**:
-
-- `BAM`, `BAMResult` — the unified class itself (THE refactor)
-- `DatasetConfig` registry — for `--dataset` CLI dispatch
-- `build_victim`, `build_surrogate` — model factories for the registry
-- `make_loader_for_dataset`, `parallel_load_images` — per-dataset image loading
-- `train_defensive_distillation`, `train_gradient_regularization` — decoupled teacher/student training (legacy trains inline)
-- `ConfidenceMaskedVictim` — wrapper class (legacy used an inline method)
-- `multi_stage_select` — backward-compat alias for canonical `multi_stage_selection`
-- `find_last_completed_generation` — free-function version of legacy's method
-
-**Every BAM algorithm function** — fitness, selection, mutation operators,
-GenerationMemory, MutationStrategyBandit, adaptive_bandit_mutation,
-generate_initial_population, all S/C/T enhancement primitives — is a
-byte-faithful lift from the canonical source. Verification command:
-
-```bash
-# Re-run the provenance audit at any time:
-python -c "
-import ast, hashlib
-from pathlib import Path
-
-SOURCES = [Path('scripts/legacy'), Path('/home/benchayi/bam_reproducibility')]
-source_hashes = {}
-for root in SOURCES:
-    for f in root.rglob('*.py'):
-        if '__pycache__' in str(f): continue
-        try:
-            src = f.read_text(); tree = ast.parse(src); lines = src.splitlines()
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
-                    body = '\n'.join(lines[node.lineno-1:node.end_lineno])
-                    h = hashlib.md5(body.encode()).hexdigest()[:8]
-                    source_hashes.setdefault((node.name, h), str(f))
-        except: pass
-lifted = invented = 0
-for d in [Path('bam'), Path('models')]:
-    for f in sorted(d.rglob('*.py')):
-        if '__pycache__' in str(f) or f.name == '__init__.py': continue
-        try:
-            src = f.read_text(); tree = ast.parse(src); lines = src.splitlines()
-        except: continue
-        for node in ast.iter_child_nodes(tree):
-            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
-                if node.name.startswith('_') and not node.name.startswith('__'): continue
-                body = '\n'.join(lines[node.lineno-1:node.end_lineno])
-                h = hashlib.md5(body.encode()).hexdigest()[:8]
-                if (node.name, h) in source_hashes: lifted += 1
-                else: invented += 1
-print(f'{lifted}/{lifted+invented} byte-faithful lifts ({100*lifted//(lifted+invented)}%)')
-"
-```
-
-## End-to-end smoke test
-
-The 4 enhancement combinations (workshop, C, T, C+T) are exercised by:
-```bash
-python _proof_of_concept.py
-```
-
 ## Test suite
 
-The repo ships with 8 tests covering everything except long-running paper-scale
+The repo ships with 7 tests covering everything except long-running paper-scale
 training. Run them all with:
 
 ```bash
@@ -340,7 +273,6 @@ bash tests/run_tests.sh
 |---|---|---|---|
 | 1 | `test_imports.py` | All 26 modules import cleanly | <1s |
 | 1 | `test_config.py` | config paths + dataset registry consistent | <1s |
-| 1 | `test_provenance.py` | 111/125 functions are byte-faithful lifts; rest are allow-listed infra | <1s |
 | 1 | `test_notebooks.py` | All 4 notebooks valid JSON + script references resolve | <1s |
 | 2 | `test_unified_bam.py` | All 4 enhancement combos (workshop, C, T, C+T) run end-to-end | ~30s |
 | 2 | `test_defenses.py` | `ConfidenceMaskedVictim` + `NoisyVictimWrapper` produce expected behaviour | <5s |
@@ -348,9 +280,8 @@ bash tests/run_tests.sh
 | 3 | `test_paper_match.py` | Loads pretrained CIFAR-10 AlexNet victim; **victim accuracy matches paper's reported 0.825 byte-for-byte (0.8258)**; mini-BAM produces valid output | ~1min |
 
 **Tier 3 needs:**
-- A CIFAR-10 AlexNet `teacher_alexnet_for_cifar10_state_dict` checkpoint on the
-  local filesystem (the test auto-discovers it in common locations under
-  `/home/benchayi/shared_drive/model_extraction/`)
+- The CIFAR-10 AlexNet victim ships in `assets/checkpoints/cifar10/`, so this test
+  runs out of the box. (Override with the `BAM_CIFAR10_VICTIM` env var if needed.)
 - If no checkpoint is found, the test is SKIPPED, not failed
 - If CUDA is broken on the machine, set `BAM_TEST_FORCE_CPU=1` to fall back to CPU
 

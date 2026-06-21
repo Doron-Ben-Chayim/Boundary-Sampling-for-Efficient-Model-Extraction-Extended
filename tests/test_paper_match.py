@@ -20,11 +20,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 
+import os
+
+# Candidates: the victim bundled with the repo (assets/), then an env override.
 VICTIM_CANDIDATES = [
-    "/home/benchayi/shared_drive/model_extraction/revision_code_tests/teacher_alexnet_for_cifar10_state_dict",
-    "/home/benchayi/shared_drive/model_extraction/Boundary-Sampling-for-Efficient-Model-Extraction/Examples/teacher_alexnet_for_cifar10_state_dict",
-    "/home/benchayi/shared_drive/model_extraction/revision_code_tests/Examples/teacher_alexnet_for_cifar10_state_dict",
+    str(REPO_ROOT / "assets" / "checkpoints" / "cifar10" / "teacher_alexnet_for_cifar10_state_dict"),
 ]
+if os.environ.get("BAM_CIFAR10_VICTIM"):
+    VICTIM_CANDIDATES.insert(0, os.environ["BAM_CIFAR10_VICTIM"])
 
 
 def main() -> int:

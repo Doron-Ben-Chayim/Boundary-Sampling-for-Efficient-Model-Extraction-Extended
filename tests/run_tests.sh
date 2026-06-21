@@ -2,7 +2,7 @@
 # Run the BAM test suite. Three tiers, ordered by cost.
 #
 # Tier 1 (fast, ~5 sec, no GPU, no data):
-#   imports, config, provenance, notebooks
+#   imports, config, notebooks
 #
 # Tier 2 (~30 sec, no GPU, downloads CIFAR-10 to ./data/):
 #   unified_bam, defenses, cli
@@ -18,14 +18,10 @@
 set -u
 cd "$(dirname "$0")/.."
 
-# Pick Python: prefer the conda llama-test env (has torch); fallback to system python
+# Use whatever Python is on PATH (must have torch + the requirements installed).
 PYTHON=""
-for candidate in \
-    /home/benchayi/.conda/envs/llama-test/bin/python \
-    /home/benchayi/.conda/envs/blackwell-sm120/bin/python \
-    python3 \
-    python; do
-    if [ -x "$candidate" ] || command -v "$candidate" >/dev/null 2>&1; then
+for candidate in python3 python; do
+    if command -v "$candidate" >/dev/null 2>&1; then
         PYTHON=$candidate
         break
     fi
@@ -40,7 +36,7 @@ echo ""
 MAX_TIER=${1:-3}
 if [ "$MAX_TIER" = "--tier" ]; then MAX_TIER=$2; fi
 
-TIER1=(test_imports test_config test_provenance test_notebooks)
+TIER1=(test_imports test_config test_notebooks)
 TIER2=(test_unified_bam test_defenses test_cli)
 TIER3=(test_paper_match)
 

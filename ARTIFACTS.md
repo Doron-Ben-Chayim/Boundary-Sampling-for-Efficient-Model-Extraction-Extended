@@ -77,13 +77,9 @@ themselves (~1–4 GPU-hours per victim) but providing them saves time.
 | Monkey-10 ResNet-18 | ~93 MB | `monkey10_resnet18.pth` | Monkey species | Tables 3, 8 |
 | Fashion-MNIST classifier | ~10 MB | `fmnist_mnist_classifier.pth` | FMNIST train | Tables 3, 8 |
 
-**Where these live now (on this machine):**
-- `teacher_alexnet_for_cifar10_state_dict`: 4 copies in `/home/benchayi/shared_drive/model_extraction/{revision_code_tests,Boundary-Sampling-for-Efficient-Model-Extraction/Examples,revision_code_tests/Examples,revision_code_tests/gradient_obfuscation}/`
-- Others: `/home/benchayi/shared_drive/model_extraction/revision_code_tests/scalability/checkpoints/{cifar10,cifar100,food101_10,PathMNIST,...}/`
-
-**Hosting recommendation:** Upload the 7 victim checkpoints (~3 GB total) as a
-single tarball to **Zenodo** (free, gets a DOI, persistent). The repo's
-`scripts/download_victims.sh` (below) fetches them on demand.
+> **Note:** the CIFAR-10 and CIFAR-100 victims already ship in the repo under
+> `assets/checkpoints/` (so those attacks run on a fresh clone). The larger victims
+> are distributed separately — see [Hosting strategy](#hosting-strategy-summary).
 
 ---
 

@@ -8,7 +8,7 @@ module wraps it with optional behaviour swaps for the journal-extension
 enhancements (S, C, T) plus the defense / mmap / noise hooks.
 
 When all enhancement flags are False, BAM behaves exactly like the original
-workshop algorithm (verified by numerical equivalence test, _numerical_check.py).
+workshop algorithm (all enhancement flags off == the workshop genetic algorithm).
 
 Usage::
 
