@@ -1,0 +1,2921 @@
+"""
+Image Generation with Multi-Armed Bandit and Psychedelic Mutations - CIFAR-100 Version
+Evolutionary algorithm with adaptive mutation strategy selection for maximum exploration
+
+NEW FEATURES:
+- Multi-Armed Bandit for adaptive mutation strategy selection
+- Psychedelic-style mutations (perlin warp, color shift, swirl, kaleidoscope, etc.)
+- One-generation delay reward calculation
+- Tracks which samples came from which mutation strategy
+
+Configured for CIFAR-100: 32x32 RGB images (native resolution), 100 classes
+Initial population seeded with resized ImageNet sampled images
+Uses pretrained WideResNet victim from: repo_config.CHECKPOINTS_ROOT / "cifar100" / "wideresnet_cifar100.pth"
+"""
+
+import gc
+import os
+import random
+import time
+import warnings
+from collections import defaultdict, deque
+import psutil
+import logging
+import sys
+from datetime import datetime
+import math
+import config as repo_config  # repo-root paths (renamed to avoid collision with BAM Config.instance)
+warnings.filterwarnings('ignore')
+
+# Configure logging to show detailed progress
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(message)s',
+    handlers=[
+        logging.FileHandler('cifar100_generation_psychadelic_debug.log'),
+        logging.StreamHandler(sys.stdout)
+    ]
+)
+logger = logging.getLogger(__name__)
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torchvision import transforms, models
+import torchvision.transforms.functional as TF
+from pathlib import Path
+import glob
+import gzip
+from scipy.ndimage import gaussian_filter
+
+# ============================================
+# CONFIGURATION - CIFAR-100
+# ============================================
+
+IMAGE_SIZE = 32  # CIFAR-100 native resolution is 32x32
+MODEL_INPUT_SIZE = 32  # WideResNet model expects 32x32 (native CIFAR resolution)
+NUM_CLASSES = 100  # CIFAR-100 has 100 fine classes
+NUM_CHANNELS = 3  # CIFAR-100 is RGB
+
+# CIFAR-100 normalization (standard for CIFAR pretrained models)
+CIFAR_MEAN = torch.tensor([0.5071, 0.4867, 0.4408]).view(1, 3, 1, 1)
+CIFAR_STD = torch.tensor([0.2675, 0.2565, 0.2761]).view(1, 3, 1, 1)
+
+# Path to saved CIFAR-100 WideResNet model
+CIFAR100_MODEL_PATH = str(repo_config.CHECKPOINTS_ROOT / 'cifar100' / 'wideresnet_cifar100.pth')
+
+class Config:
+    instance = {
+        'k': 10000,
+        'epsilon': 0.0005,
+        'population_size': 40000,
+        'generations': 100,
+        'search_spread': 20,
+        'num_of_classes': NUM_CLASSES,
+        'genetic_alg_prediction_max_batch_size': 516,
+        'data_directory': str(repo_config.GENERATIONS_ROOT),
+
+        # Resume from existing generation
+        'resume_from_generation': None,  # Set to generation number to resume from (e.g., 32 to continue from gen 32)
+
+        # Diversity mode settings (always uses probabilistic vector outputs)
+        'diversity_weight': 0.5,  # Penalize similar images (0.1-0.3 recommended)
+        'novelty_weight': 0.5,   # Reward novel images different from archive (0.1-0.2 recommended)
+        'class_balance_weight': 15.0,  # Penalize over-represented classes (AGGRESSIVE: 15.0 for strong balance enforcement)
+
+        # Multi-Armed Bandit settings
+        'use_bandit': True,  # Enable adaptive mutation strategy selection
+        'bandit_algorithm': 'ucb',  # 'ucb', 'thompson', or 'epsilon_greedy'
+        'bandit_window_size': 5,  # Number of recent generations for reward averaging
+
+        # Multi-path exploration settings
+        'enable_multipath': True,  # Enable multi-path exploration with historical injection
+        'multipath_dominance_multiplier': 2.0,  # Trigger when class is Nx over expected distribution (e.g., 2x means 2% for 100 classes)
+        'multipath_minimum_generation': 2,  # Start checking for injection from this generation onwards (need history first)
+        'multipath_missing_threshold': 5,  # A class is "missing" if not seen for this many generations
+        'multipath_injection_ratio': 0.60,  # Replace this % of top-k with historical samples (0.60 = 60% - more aggressive)
+        'multipath_cache_ratio': 0.10,  # Cache this % of k best samples per class (0.05 = 5% of k per class)
+
+        # Storage optimization settings
+        'save_mode': 'full',  # 'full', 'compressed', or 'minimal'
+        'keep_last_n_generations': None,  # Keep all generations on disk (set to N to keep only last N)
+        'save_chunk_size': 3000,  # Number of samples per chunk file (reduces memory during save/load)
+
+        # Initial population settings - use ImageNet sampled images
+        'use_real_images': True,
+        'real_images_dir': str(repo_config.IMAGENET_DIR),
+        'real_images_ratio': 1.0,  # Use 100% real images from ImageNet
+
+        # Memory optimization - GPU-first disk-backed population storage
+        'use_disk_population': True,  # Store population on disk between generations
+        'keep_population_in_ram': False,  # Keep full population in RAM (uses more memory)
+        'use_gpu_storage': True,  # Load images directly to GPU VRAM (recommended)
+        'imagenet_batch_size': 3000,  # Load ImageNet images in batches to GPU
+    }
+
+# ============================================
+# NORMALIZATION FUNCTIONS
+# ============================================
+
+def normalize_for_model(img):
+    """Normalize RGB image for model input using CIFAR-100 normalization."""
+    img = torch.clamp(img, 0, 1)
+    normalized = (img - CIFAR_MEAN.to(img.device)) / CIFAR_STD.to(img.device)
+    return normalized
+
+def denormalize_from_model(img):
+    """Denormalize from model space back to [0,1] using CIFAR-100 normalization."""
+    denorm = img * CIFAR_STD.to(img.device) + CIFAR_MEAN.to(img.device)
+    return torch.clamp(denorm, 0, 1)
+
+def generate_fourier_noise(shape, beta_range=(1.0, 3.0), device=None):
+    """Generate Fourier noise with 1/f^beta spectrum for RGB images (GPU-optimized)."""
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    b, c, h, w = shape
+    noise = torch.randn(shape, device=device)
+
+    # Create frequency grid on GPU
+    fy = torch.fft.fftfreq(h, device=device).view(-1, 1)
+    fx = torch.fft.fftfreq(w, device=device).view(1, -1)
+    freq = torch.sqrt(fx**2 + fy**2)
+
+    # Apply power law scaling
+    beta = torch.empty(1).uniform_(*beta_range).item()
+    scale = 1.0 / (freq + 1e-6) ** beta
+    scale = scale / scale.max()
+
+    # Apply scaling in frequency domain
+    noise_f = torch.fft.fftn(noise, dim=(-2, -1))
+    noise_f = noise_f * scale
+    noise = torch.fft.ifftn(noise_f, dim=(-2, -1)).real
+
+    # Normalize each channel independently to [0, 1]
+    for i in range(b):
+        for j in range(c):
+            channel = noise[i, j]
+            noise[i, j] = (channel - channel.min()) / (channel.max() - channel.min() + 1e-8)
+
+    return noise
+
+# ============================================
+# PSYCHEDELIC TRANSFORMATION FUNCTIONS
+# ============================================
+
+def bilinear_sample(image, x_coords, y_coords):
+    """Bilinear interpolation for smooth sampling"""
+    h, w = image.shape
+    device = image.device
+
+    x0 = torch.floor(x_coords).long()
+    x1 = x0 + 1
+    y0 = torch.floor(y_coords).long()
+    y1 = y0 + 1
+
+    x0 = torch.clamp(x0, 0, w - 1)
+    x1 = torch.clamp(x1, 0, w - 1)
+    y0 = torch.clamp(y0, 0, h - 1)
+    y1 = torch.clamp(y1, 0, h - 1)
+
+    wx = x_coords - x0.float()
+    wy = y_coords - y0.float()
+
+    result = (image[y0, x0] * (1 - wx) * (1 - wy) +
+              image[y0, x1] * wx * (1 - wy) +
+              image[y1, x0] * (1 - wx) * wy +
+              image[y1, x1] * wx * wy)
+
+    return result
+
+def perlin_warp(image, scale=30, strength=20):
+    """
+    Warp image using Perlin-like noise flow field (smooth psychedelic distortion)
+    Creates smooth, flowing deformations like liquid or psychedelic visuals
+    """
+    _, _, h, w = image.shape
+    device = image.device
+
+    # Generate Perlin-like noise using multiple octaves of sine waves
+    def generate_perlin_2d(shape, scale, octaves=4):
+        noise = torch.zeros(shape, device=device)
+        amplitude = 1.0
+        frequency = 1.0
+
+        for _ in range(octaves):
+            # Random phase for each octave
+            phase_x = torch.rand(1, device=device) * 2 * np.pi
+            phase_y = torch.rand(1, device=device) * 2 * np.pi
+
+            y = torch.linspace(0, frequency * 2 * np.pi, shape[0], device=device)
+            x = torch.linspace(0, frequency * 2 * np.pi, shape[1], device=device)
+            yy, xx = torch.meshgrid(y, x, indexing='ij')
+
+            # Multiple sine waves create organic patterns
+            octave_noise = (torch.sin(xx + phase_x) * torch.cos(yy + phase_y) +
+                           torch.cos(xx * 1.3 + phase_y) * torch.sin(yy * 1.7 + phase_x))
+
+            noise += amplitude * octave_noise
+            amplitude *= 0.5
+            frequency *= 2.0
+
+        return noise / (noise.abs().max() + 1e-8)
+
+    # Generate flow field (displacement in x and y)
+    dx = generate_perlin_2d((h, w), scale=scale) * strength
+    dy = generate_perlin_2d((h, w), scale=scale) * strength
+
+    # Create warped coordinates
+    y_coords = torch.arange(h, dtype=torch.float32, device=device).view(h, 1).expand(h, w)
+    x_coords = torch.arange(w, dtype=torch.float32, device=device).view(1, w).expand(h, w)
+
+    # Apply displacement
+    new_y = torch.clamp(y_coords + dy, 0, h - 1)
+    new_x = torch.clamp(x_coords + dx, 0, w - 1)
+
+    # Bilinear sampling for smooth warping
+    warped = torch.zeros_like(image)
+    for c in range(image.shape[1]):
+        warped[0, c] = bilinear_sample(image[0, c], new_x, new_y)
+
+    return warped
+
+def rgb_to_hsv(rgb):
+    """Convert RGB to HSV color space - expects (1, 3, H, W) returns (1, 3, H, W)"""
+    r, g, b = rgb[0, 0], rgb[0, 1], rgb[0, 2]
+
+    maxc = torch.max(torch.max(r, g), b)
+    minc = torch.min(torch.min(r, g), b)
+    v = maxc
+
+    deltac = maxc - minc
+    s = deltac / (maxc + 1e-8)
+
+    # Hue calculation
+    deltac = torch.where(deltac == 0, torch.ones_like(deltac), deltac)
+    rc = (maxc - r) / deltac
+    gc = (maxc - g) / deltac
+    bc = (maxc - b) / deltac
+
+    h = torch.zeros_like(r)
+    h = torch.where((r == maxc), bc - gc, h)
+    h = torch.where((g == maxc), 2.0 + rc - bc, h)
+    h = torch.where((b == maxc), 4.0 + gc - rc, h)
+    h = (h / 6.0) % 1.0
+
+    # Return with shape (1, 3, H, W)
+    return torch.stack([h, s, v], dim=0).unsqueeze(0)
+
+def hsv_to_rgb(hsv):
+    """Convert HSV to RGB color space"""
+    h, s, v = hsv[0, 0], hsv[0, 1], hsv[0, 2]
+
+    i = (h * 6.0).floor()
+    f = (h * 6.0) - i
+    i = i.long() % 6
+
+    p = v * (1.0 - s)
+    q = v * (1.0 - f * s)
+    t = v * (1.0 - (1.0 - f) * s)
+
+    r = torch.zeros_like(h)
+    g = torch.zeros_like(h)
+    b = torch.zeros_like(h)
+
+    mask = (i == 0)
+    r = torch.where(mask, v, r); g = torch.where(mask, t, g); b = torch.where(mask, p, b)
+    mask = (i == 1)
+    r = torch.where(mask, q, r); g = torch.where(mask, v, g); b = torch.where(mask, p, b)
+    mask = (i == 2)
+    r = torch.where(mask, p, r); g = torch.where(mask, v, g); b = torch.where(mask, t, b)
+    mask = (i == 3)
+    r = torch.where(mask, p, r); g = torch.where(mask, q, g); b = torch.where(mask, v, b)
+    mask = (i == 4)
+    r = torch.where(mask, t, r); g = torch.where(mask, p, g); b = torch.where(mask, v, b)
+    mask = (i == 5)
+    r = torch.where(mask, v, r); g = torch.where(mask, p, g); b = torch.where(mask, q, b)
+
+    # Stack and return with shape (1, 3, H, W)
+    return torch.stack([r, g, b], dim=0).unsqueeze(0)
+
+def psychedelic_color_shift(image, hue_shift=None, saturation_mult=None):
+    """
+    Shift colors in HSV space (creates vibrant psychedelic color changes)
+    Same shapes but COMPLETELY different colors
+    """
+    hsv = rgb_to_hsv(image)
+
+    if hue_shift is None:
+        hue_shift = random.uniform(0.1, 0.9)
+    if saturation_mult is None:
+        saturation_mult = random.uniform(1.2, 2.0)
+
+    # Shift hue (wrap around)
+    hsv[0, 0] = (hsv[0, 0] + hue_shift) % 1.0
+
+    # Boost saturation
+    hsv[0, 1] = torch.clamp(hsv[0, 1] * saturation_mult, 0, 1)
+
+    rgb = hsv_to_rgb(hsv)
+    return torch.clamp(rgb, 0, 1)
+
+def swirl_transform(image, strength=1.0, center=None):
+    """
+    Apply swirl transformation (creates spiral patterns)
+    """
+    _, _, h, w = image.shape
+    device = image.device
+
+    if center is None:
+        center = (h // 2, w // 2)
+
+    # Create coordinate grids
+    y = torch.arange(h, dtype=torch.float32, device=device)
+    x = torch.arange(w, dtype=torch.float32, device=device)
+    yy, xx = torch.meshgrid(y, x, indexing='ij')
+
+    # Calculate distance and angle from center
+    cy, cx = center
+    dy = yy - cy
+    dx = xx - cx
+    radius = torch.sqrt(dx**2 + dy**2)
+    angle = torch.atan2(dy, dx)
+
+    # Apply swirl
+    max_radius = max(h, w) / 2
+    swirl_angle = strength * (max_radius - radius) / max_radius
+    new_angle = angle + swirl_angle
+
+    # Calculate new coordinates
+    new_x = cx + radius * torch.cos(new_angle)
+    new_y = cy + radius * torch.sin(new_angle)
+
+    # Clamp coordinates
+    new_x = torch.clamp(new_x, 0, w - 1)
+    new_y = torch.clamp(new_y, 0, h - 1)
+
+    # Sample
+    warped = torch.zeros_like(image)
+    for c in range(image.shape[1]):
+        warped[0, c] = bilinear_sample(image[0, c], new_x, new_y)
+
+    return warped
+
+def organic_region_mix(image1, image2, num_blobs=5):
+    """
+    Mix two images using organic blob-shaped regions
+    """
+    _, _, h, w = image1.shape
+    device = image1.device
+
+    # Create organic mask using sum of gaussian blobs
+    mask = torch.zeros((h, w), device=device)
+
+    for _ in range(num_blobs):
+        cy = random.randint(0, h - 1)
+        cx = random.randint(0, w - 1)
+        sigma_y = random.uniform(h * 0.1, h * 0.4)
+        sigma_x = random.uniform(w * 0.1, w * 0.4)
+
+        y = torch.arange(h, dtype=torch.float32, device=device)
+        x = torch.arange(w, dtype=torch.float32, device=device)
+        yy, xx = torch.meshgrid(y, x, indexing='ij')
+
+        blob = torch.exp(-((yy - cy)**2 / (2 * sigma_y**2) + (xx - cx)**2 / (2 * sigma_x**2)))
+        mask = mask + blob
+
+    # Normalize mask
+    mask = mask / mask.max()
+    mask = mask.view(1, 1, h, w)
+
+    # Mix images
+    mixed = mask * image1 + (1 - mask) * image2
+    return torch.clamp(mixed, 0, 1)
+
+def kaleidoscope_mutation(image, num_sectors=6):
+    """
+    Create kaleidoscope effect by mirroring sectors
+    """
+    _, _, h, w = image.shape
+    device = image.device
+
+    # Get center
+    cy, cx = h // 2, w // 2
+
+    # Create coordinate grids
+    y = torch.arange(h, dtype=torch.float32, device=device) - cy
+    x = torch.arange(w, dtype=torch.float32, device=device) - cx
+    yy, xx = torch.meshgrid(y, x, indexing='ij')
+
+    # Convert to polar
+    angle = torch.atan2(yy, xx)
+    radius = torch.sqrt(xx**2 + yy**2)
+
+    # Fold angle into first sector
+    sector_angle = 2 * np.pi / num_sectors
+    folded_angle = torch.abs((angle % sector_angle) - sector_angle / 2)
+
+    # Convert back to cartesian
+    new_x = cx + radius * torch.cos(folded_angle)
+    new_y = cy + radius * torch.sin(folded_angle)
+
+    # Clamp
+    new_x = torch.clamp(new_x, 0, w - 1)
+    new_y = torch.clamp(new_y, 0, h - 1)
+
+    # Sample
+    result = torch.zeros_like(image)
+    for c in range(image.shape[1]):
+        result[0, c] = bilinear_sample(image[0, c], new_x, new_y)
+
+    return result
+
+def spectral_shift(image):
+    """
+    Shift colors using spectral analysis
+    """
+    # FFT on each channel
+    result = torch.zeros_like(image)
+
+    for c in range(image.shape[1]):
+        channel = image[0, c]
+        fft = torch.fft.fft2(channel)
+
+        # Random phase shift
+        phase_shift = torch.rand_like(fft.real) * 2 * np.pi
+        fft = fft * torch.exp(1j * phase_shift * 0.1)
+
+        result[0, c] = torch.fft.ifft2(fft).real
+
+    # Normalize
+    result = (result - result.min()) / (result.max() - result.min() + 1e-8)
+    return torch.clamp(result, 0, 1)
+
+def smooth_noise_mutation(image, strength=0.05):
+    """Add smooth noise to image"""
+    noise = generate_fourier_noise(image.shape, beta_range=(2.0, 3.0), device=image.device)
+    noise = (noise - 0.5) * strength * 2
+    return torch.clamp(image + noise, 0, 1)
+
+def geometric_mutation(image, max_rotation=15):
+    """Apply random geometric transformations"""
+    angle = random.uniform(-max_rotation, max_rotation)
+    scale = random.uniform(0.9, 1.1)
+
+    # Use torchvision functional transforms
+    img_pil = TF.to_pil_image(image[0])
+    img_pil = TF.rotate(img_pil, angle)
+    img_pil = TF.affine(img_pil, angle=0, translate=(0, 0), scale=scale, shear=0)
+    result = TF.to_tensor(img_pil).unsqueeze(0).to(image.device)
+
+    return torch.clamp(result, 0, 1)
+
+def photometric_jitter(image, brightness=0.2, contrast=0.2):
+    """Apply photometric jittering"""
+    # Brightness
+    brightness_factor = 1.0 + random.uniform(-brightness, brightness)
+    result = image * brightness_factor
+
+    # Contrast
+    contrast_factor = 1.0 + random.uniform(-contrast, contrast)
+    mean = result.mean()
+    result = (result - mean) * contrast_factor + mean
+
+    return torch.clamp(result, 0, 1)
+
+def gradient_blend(image1, image2, angle=None):
+    """Blend two images with a gradient mask"""
+    _, _, h, w = image1.shape
+    device = image1.device
+
+    if angle is None:
+        angle = random.uniform(0, 360)
+
+    # Create gradient
+    y = torch.linspace(-1, 1, h, device=device)
+    x = torch.linspace(-1, 1, w, device=device)
+    yy, xx = torch.meshgrid(y, x, indexing='ij')
+
+    # Rotate gradient
+    rad = np.radians(angle)
+    gradient = xx * np.cos(rad) + yy * np.sin(rad)
+
+    # Normalize to [0, 1]
+    gradient = (gradient - gradient.min()) / (gradient.max() - gradient.min() + 1e-8)
+    gradient = gradient.view(1, 1, h, w)
+
+    # Blend
+    return gradient * image1 + (1 - gradient) * image2
+
+# ============================================
+# IMAGENET LOADING FUNCTIONS
+# ============================================
+
+def load_imagenet_images(image_dir, num_images, image_size=32, batch_size=500, use_gpu=True):
+    """Load ImageNet images from directory and prepare for model input (GPU-optimized)."""
+    logger.info("="*80)
+    logger.info("ENTERING load_imagenet_images()")
+    logger.info(f"  Parameters: image_dir={image_dir}, num_images={num_images}")
+    logger.info(f"  image_size={image_size}, batch_size={batch_size}, use_gpu={use_gpu}")
+    logger.info("="*80)
+
+    device = torch.device("cuda" if (torch.cuda.is_available() and use_gpu) else "cpu")
+    storage_type = "GPU VRAM" if device.type == "cuda" else "CPU RAM"
+
+    image_paths = []
+    for ext in ['*.jpg', '*.JPEG', '*.png', '*.jpeg']:
+        image_paths.extend(glob.glob(f"{image_dir}/**/{ext}", recursive=True))
+        image_paths.extend(glob.glob(f"{image_dir}/{ext}"))
+
+    if len(image_paths) == 0:
+        logger.warning(f"No images found in {image_dir}")
+        print(f"No images found in {image_dir}")
+        return None
+
+    logger.info(f"Found {len(image_paths)} images in {image_dir}")
+    print(f"Found {len(image_paths)} images in {image_dir}")
+
+    # Sample images
+    if len(image_paths) > num_images:
+        sampled_paths = random.sample(image_paths, num_images)
+    else:
+        sampled_paths = image_paths
+        if len(sampled_paths) < num_images:
+            logger.warning(f"Only {len(sampled_paths)} images available")
+            print(f"Warning: Only {len(sampled_paths)} images available")
+
+    transform = transforms.Compose([
+        transforms.Resize((image_size, image_size)),
+        transforms.ToTensor(),
+    ])
+
+    from PIL import Image
+
+    processed_images = []
+
+    print(f"Loading {len(sampled_paths)} ImageNet images to {storage_type}...")
+
+    for batch_start in range(0, len(sampled_paths), batch_size):
+        batch_end = min(batch_start + batch_size, len(sampled_paths))
+        batch_paths = sampled_paths[batch_start:batch_end]
+
+        batch_arrays = []
+        for path in batch_paths:
+            try:
+                img = Image.open(path).convert('RGB')
+                img_tensor = transform(img)
+                batch_arrays.append(img_tensor.numpy())
+                img.close()
+            except Exception as e:
+                continue
+
+        try:
+            if len(batch_arrays) > 0:
+                batch_tensor = torch.from_numpy(np.stack(batch_arrays)).to(device)
+                normalized = normalize_for_model(batch_tensor)
+                processed_images.append(normalized)
+                del batch_tensor
+        except Exception as e:
+            try:
+                batch_arrays = [arr for arr in batch_arrays if arr is not None]
+                for img_array in batch_arrays:
+                    try:
+                        img_tensor = torch.from_numpy(img_array).unsqueeze(0).to(device)
+                        del img_array
+                        normalized = normalize_for_model(img_tensor)
+                        processed_images.append(normalized)
+                        del img_tensor, normalized
+                    except Exception as e2:
+                        continue
+            except:
+                pass
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        if (batch_end) % 1000 == 0 or batch_end == len(sampled_paths):
+            if device.type == "cuda":
+                vram_allocated, _, _ = get_vram_usage_gb()
+                print(f"  Processed {batch_end}/{num_images} images... VRAM: {vram_allocated:.2f}GB")
+            else:
+                process_ram = get_ram_usage_gb()
+                print(f"  Processed {batch_end}/{num_images} images... RAM: {process_ram:.2f}GB")
+
+    logger.info("Finalizing ImageNet image loading...")
+    if len(processed_images) > 0:
+        logger.info(f"  Splitting {len(processed_images)} batches into individual images (memory-optimized)...")
+        final_images = []
+        for batch_idx, batch in enumerate(processed_images):
+            individual_images = list(torch.split(batch, 1, dim=0))
+            final_images.extend(individual_images)
+            del individual_images
+            if batch_idx % 10 == 0:
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+        del processed_images
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        logger.info(f"Successfully loaded {len(final_images)} ImageNet RGB images to {storage_type}")
+        print(f"Successfully loaded {len(final_images)} ImageNet RGB images to {storage_type}")
+        return final_images
+    else:
+        logger.warning(f"No images loaded")
+        print(f"No images loaded")
+        return []
+
+def generate_initial_population(num_images, image_size=32, num_channels=3,
+                                use_real_images=False, real_images_dir=None, real_images_ratio=1.0,
+                                use_gpu=True, batch_size=500):
+    """Generate initial population with option to use ImageNet images (GPU-optimized)."""
+    logger.info("="*80)
+    logger.info("ENTERING generate_initial_population()")
+    logger.info(f"  Parameters: num_images={num_images}, use_real_images={use_real_images}")
+    logger.info(f"  real_images_ratio={real_images_ratio}, use_gpu={use_gpu}")
+    logger.info("="*80)
+
+    device = torch.device("cuda" if (torch.cuda.is_available() and use_gpu) else "cpu")
+    data = []
+
+    if use_real_images and real_images_dir is not None:
+        num_real = int(num_images * real_images_ratio)
+        num_synthetic = num_images - num_real
+
+        storage_type = "GPU VRAM" if device.type == "cuda" else "CPU RAM"
+        print(f"Generating initial population: {num_real} ImageNet + {num_synthetic} synthetic = {num_images} total")
+        print(f"  Storage location: {storage_type}")
+
+        if device.type == "cuda":
+            vram_before, _, _ = get_vram_usage_gb()
+            print(f"  VRAM before loading ImageNet: {vram_before:.2f}GB")
+        else:
+            ram_before = get_ram_usage_gb()
+            print(f"  RAM before loading ImageNet: {ram_before:.2f}GB")
+
+        if num_real > 0:
+            real_data = load_imagenet_images(real_images_dir, num_real, image_size,
+                                            batch_size=batch_size, use_gpu=use_gpu)
+            if real_data is not None:
+                data.extend(real_data)
+                print(f"Added {len(real_data)} ImageNet images to initial population")
+
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+                if device.type == "cuda":
+                    vram_after, _, _ = get_vram_usage_gb()
+                    print(f"  VRAM after loading ImageNet: {vram_after:.2f}GB (delta: +{vram_after - vram_before:.2f}GB)")
+                else:
+                    ram_after = get_ram_usage_gb()
+                    print(f"  RAM after loading ImageNet: {ram_after:.2f}GB (delta: +{ram_after - ram_before:.2f}GB)")
+            else:
+                num_synthetic = num_images
+                print(f"Failed to load ImageNet images, generating {num_synthetic} synthetic images instead")
+
+        if num_synthetic > 0:
+            print(f"Generating {num_synthetic} synthetic RGB images on {device.type.upper()}...")
+            synthetic_batch_size = min(500, num_synthetic)
+
+            for batch_start in range(0, num_synthetic, synthetic_batch_size):
+                batch_end = min(batch_start + synthetic_batch_size, num_synthetic)
+                batch_count = batch_end - batch_start
+
+                batch_images = []
+                for i in range(batch_start, batch_end):
+                    shape = (1, num_channels, image_size, image_size)
+                    strategy = i % 4
+
+                    if strategy == 0:
+                        img = generate_fourier_noise(shape, beta_range=(2.0, 3.5), device=device)
+                    elif strategy == 1:
+                        img = generate_fourier_noise(shape, beta_range=(0.5, 1.5), device=device)
+                    elif strategy == 2:
+                        img = torch.randn(shape, device=device) * 0.25 + 0.5
+                        img = torch.clamp(img, 0, 1)
+                    else:
+                        img = torch.rand(shape, device=device)
+
+                    img_normalized = normalize_for_model(img)
+                    batch_images.append(img_normalized)
+                    del img
+
+                data.extend(batch_images)
+                del batch_images
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+                if batch_end % 1000 == 0 or batch_end == num_synthetic:
+                    print(f"  Generated {batch_end}/{num_synthetic} synthetic images...")
+
+            print(f"Added {num_synthetic} synthetic images to initial population")
+    else:
+        print(f"Generating {num_images} synthetic RGB images for initial population on {device.type.upper()}...")
+        synthetic_batch_size = min(500, num_images)
+
+        for batch_start in range(0, num_images, synthetic_batch_size):
+            batch_end = min(batch_start + synthetic_batch_size, num_images)
+
+            batch_images = []
+            for i in range(batch_start, batch_end):
+                shape = (1, num_channels, image_size, image_size)
+                strategy = i % 4
+
+                if strategy == 0:
+                    img = generate_fourier_noise(shape, beta_range=(2.0, 3.5), device=device)
+                elif strategy == 1:
+                    img = generate_fourier_noise(shape, beta_range=(0.5, 1.5), device=device)
+                elif strategy == 2:
+                    img = torch.randn(shape, device=device) * 0.25 + 0.5
+                    img = torch.clamp(img, 0, 1)
+                else:
+                    img = torch.rand(shape, device=device)
+
+                img_normalized = normalize_for_model(img)
+                batch_images.append(img_normalized)
+                del img
+
+            data.extend(batch_images)
+            del batch_images
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            if batch_end % 1000 == 0 or batch_end == num_images:
+                print(f"  Generated {batch_end}/{num_images} synthetic images...")
+
+    print(f"Initial population ready: {len(data)} images on {device.type.upper()}")
+    return data
+
+# ============================================
+# DIVERSITY METRICS
+# ============================================
+
+def compute_image_diversity_penalty(population, sample_rate=0.1):
+    """Compute diversity penalty based on image similarity."""
+    images = torch.cat([ind[0] for ind in population], dim=0)
+    n = len(images)
+    device = images.device
+
+    n_samples = max(int(n * sample_rate), 10)
+    sample_indices = random.sample(range(n), min(n_samples, n))
+
+    penalties = torch.zeros(n, device=device)
+
+    for i in sample_indices:
+        img_i = images[i].view(-1)
+        compare_indices = random.sample(range(n), min(20, n))
+
+        for j in compare_indices:
+            if i != j:
+                img_j = images[j].view(-1)
+                distance = torch.norm(img_i - img_j)
+                similarity = torch.exp(-distance / 10.0)
+                penalties[i] += similarity
+
+    if penalties.max() > 0:
+        penalties = penalties / penalties.max()
+
+    return penalties.cpu().tolist()
+
+def compute_prediction_diversity(predictions):
+    """Compute diversity in prediction space."""
+    probs = torch.softmax(predictions, dim=1)
+    epsilon = 1e-10
+    entropy = -(probs * torch.log(probs + epsilon)).sum(dim=1)
+    mean_pred = probs.mean(dim=0, keepdim=True)
+    divergence = torch.norm(probs - mean_pred, dim=1)
+    diversity_score = entropy + 0.5 * divergence
+    return diversity_score
+
+def compute_novelty_score(population, archive=None, k=10, sample_rate=0.2):
+    """Novelty search: reward samples different from archive."""
+    if archive is None or len(archive) == 0:
+        return torch.ones(len(population)).tolist()
+
+    current_images = torch.cat([ind[0] for ind in population], dim=0)
+    archive_images = torch.cat(archive, dim=0)
+    device = current_images.device
+
+    n_archive_samples = max(int(len(archive_images) * sample_rate), k + 1)
+    sample_indices = torch.randperm(len(archive_images))[:n_archive_samples]
+    archive_sampled = archive_images[sample_indices]
+
+    novelty_scores = []
+    current_flat = current_images.view(len(current_images), -1)
+    archive_flat = archive_sampled.view(len(archive_sampled), -1)
+
+    for img_flat in current_flat:
+        distances = torch.norm(archive_flat - img_flat.unsqueeze(0), dim=1)
+        k_nearest_dists, _ = torch.topk(distances, min(k, len(distances)), largest=False)
+        novelty = k_nearest_dists.mean().item()
+        novelty_scores.append(novelty)
+
+    if max(novelty_scores) > 0:
+        novelty_scores = [s / max(novelty_scores) for s in novelty_scores]
+
+    return novelty_scores
+
+# ============================================
+# FITNESS AND SELECTION
+# ============================================
+
+def diversity_fitness(population, epsilon, archive=None,
+                      diversity_weight=0.3, novelty_weight=0.2,
+                      class_balance_weight=0.5):
+    """Fitness function encouraging boundary exploration, diversity, and class balance."""
+    predictions_tensor = torch.cat([ind[1] for ind in population])
+    max_probs, predicted_classes = torch.max(predictions_tensor, dim=1)
+    device = predictions_tensor.device
+
+    boundary_fitness = torch.clamp(max_probs - epsilon, min=0.0)
+    diversity_penalties = compute_image_diversity_penalty(population, sample_rate=0.1)
+    diversity_penalties = torch.tensor(diversity_penalties, device=device)
+    pred_diversity = compute_prediction_diversity(predictions_tensor)
+    novelty_scores = compute_novelty_score(population, archive, k=10)
+    novelty_scores = torch.tensor(novelty_scores, device=device)
+
+    num_classes = predictions_tensor.shape[1]
+    class_balance_penalty = torch.zeros_like(boundary_fitness)
+
+    unique_classes, class_counts = torch.unique(predicted_classes, return_counts=True)
+
+    total_samples = len(predicted_classes)
+    ideal_count = total_samples / num_classes if num_classes > 0 else 1.0
+
+    penalty_per_class = torch.zeros(num_classes, device=device)
+    for cls_idx, count in zip(unique_classes, class_counts):
+        if count > ideal_count:
+            over_rep_ratio = count.float() / ideal_count if ideal_count > 0 else 1.0
+            penalty_per_class[cls_idx] = over_rep_ratio ** 2
+        else:
+            under_rep_ratio = ideal_count / (count.float() + 1) if (count.float() + 1) > 0 else 1.0
+            penalty_per_class[cls_idx] = -under_rep_ratio * 0.5
+
+    for idx, pred_class in enumerate(predicted_classes):
+        confidence = max_probs[idx]
+        class_balance_penalty[idx] = penalty_per_class[pred_class] * confidence
+
+    final_fitness = (boundary_fitness +
+                     diversity_weight * diversity_penalties -
+                     diversity_weight * pred_diversity * 0.1 -
+                     novelty_weight * novelty_scores +
+                     class_balance_weight * class_balance_penalty)
+
+    return final_fitness.cpu().tolist(), predicted_classes.cpu().numpy()
+
+def multi_stage_selection(population, fitnesses, predicted_classes, k, num_classes):
+    """Multi-stage selection ensuring diversity across classes."""
+    n = len(population)
+    min_per_class = max(1, k // (num_classes * 3)) if num_classes > 0 else 1
+
+    class_populations = defaultdict(list)
+    for idx in range(n):
+        pred_class = predicted_classes[idx]
+        class_populations[pred_class].append((idx, fitnesses[idx]))
+
+    selected_indices = set()
+
+    for class_id in range(num_classes):
+        if class_id in class_populations:
+            class_samples = class_populations[class_id]
+            class_samples.sort(key=lambda x: x[1])
+            n_select = min(min_per_class, len(class_samples))
+            for idx, _ in class_samples[:n_select]:
+                selected_indices.add(idx)
+
+    all_samples = [(i, fitnesses[i]) for i in range(n)]
+    all_samples.sort(key=lambda x: x[1])
+
+    for idx, _ in all_samples:
+        if len(selected_indices) >= k:
+            break
+        selected_indices.add(idx)
+
+    selected_indices = list(selected_indices)[:k]
+    selected_population = [population[idx] for idx in selected_indices]
+    selected_fitnesses = [fitnesses[idx] for idx in selected_indices]
+    return selected_population, selected_fitnesses
+
+# ============================================
+# MULTI-ARMED BANDIT
+# ============================================
+
+class MutationStrategyBandit:
+    """Multi-Armed Bandit for adaptive mutation strategy selection"""
+
+    def __init__(self, strategy_names, algorithm='ucb', window_size=5):
+        self.strategy_names = strategy_names
+        self.num_strategies = len(strategy_names)
+        self.algorithm = algorithm
+        self.window_size = window_size
+
+        self.rewards = defaultdict(lambda: deque(maxlen=window_size))
+        self.counts = defaultdict(int)
+        self.total_samples = 0
+
+        self.alpha = defaultdict(lambda: 1.0)
+        self.beta = defaultdict(lambda: 1.0)
+
+        self.class_distribution_history = []
+        self.generation_stats = []
+
+    def select_strategies(self, num_offspring, generation):
+        """Select mutation strategies using bandit algorithm"""
+        if generation < 3:
+            allocation = {name: num_offspring // self.num_strategies
+                         for name in self.strategy_names}
+            remainder = num_offspring - sum(allocation.values())
+            for i in range(remainder):
+                allocation[self.strategy_names[i]] += 1
+            return allocation
+
+        if self.algorithm == 'ucb':
+            return self._ucb_select(num_offspring, generation)
+        elif self.algorithm == 'thompson':
+            return self._thompson_select(num_offspring, generation)
+        elif self.algorithm == 'epsilon_greedy':
+            return self._epsilon_greedy_select(num_offspring, generation)
+        else:
+            return self._ucb_select(num_offspring, generation)
+
+    def _ucb_select(self, num_offspring, generation, c=2.0):
+        """Upper Confidence Bound selection"""
+        ucb_scores = {}
+        total_count = sum(self.counts.values()) + 1e-6
+
+        for name in self.strategy_names:
+            if self.counts[name] == 0:
+                ucb_scores[name] = float('inf')
+            else:
+                mean_reward = np.mean(self.rewards[name]) if len(self.rewards[name]) > 0 else 0.0
+                exploration_bonus = c * np.sqrt(np.log(total_count) / self.counts[name])
+                ucb_scores[name] = mean_reward + exploration_bonus
+
+        total_score = sum(max(0.0, score) for score in ucb_scores.values() if score != float('inf'))
+
+        allocation = {}
+        for name in self.strategy_names:
+            if ucb_scores[name] == float('inf'):
+                allocation[name] = max(1, num_offspring // (self.num_strategies * 2))
+            elif total_score > 0:
+                proportion = max(0.0, ucb_scores[name]) / total_score
+                allocation[name] = int(proportion * num_offspring)
+            else:
+                allocation[name] = num_offspring // self.num_strategies
+
+        current_total = sum(allocation.values())
+        if current_total < num_offspring:
+            best_strategy = max(ucb_scores.keys(), key=lambda k: ucb_scores[k] if ucb_scores[k] != float('inf') else -float('inf'))
+            allocation[best_strategy] += num_offspring - current_total
+        elif current_total > num_offspring:
+            worst_strategy = min(ucb_scores.keys(), key=lambda k: ucb_scores[k] if ucb_scores[k] != float('inf') else float('inf'))
+            allocation[worst_strategy] = max(0, allocation[worst_strategy] - (current_total - num_offspring))
+
+        return allocation
+
+    def _thompson_select(self, num_offspring, generation):
+        """Thompson Sampling using Beta distribution"""
+        sampled_values = {}
+        for name in self.strategy_names:
+            sampled_values[name] = np.random.beta(self.alpha[name], self.beta[name])
+
+        total_value = sum(sampled_values.values())
+        allocation = {}
+        for name in self.strategy_names:
+            proportion = sampled_values[name] / total_value
+            allocation[name] = int(proportion * num_offspring)
+
+        current_total = sum(allocation.values())
+        if current_total < num_offspring:
+            best_strategy = max(sampled_values.keys(), key=lambda k: sampled_values[k])
+            allocation[best_strategy] += num_offspring - current_total
+        elif current_total > num_offspring:
+            worst_strategy = min(sampled_values.keys(), key=lambda k: sampled_values[k])
+            allocation[worst_strategy] -= current_total - num_offspring
+
+        return allocation
+
+    def _epsilon_greedy_select(self, num_offspring, generation, epsilon=0.2):
+        """Epsilon-Greedy selection"""
+        epsilon_decay = max(0.05, epsilon * (1 - generation / 100))
+
+        mean_rewards = {}
+        for name in self.strategy_names:
+            if len(self.rewards[name]) > 0:
+                mean_rewards[name] = np.mean(self.rewards[name])
+            else:
+                mean_rewards[name] = 0.0
+
+        allocation = {name: 0 for name in self.strategy_names}
+
+        explore_samples = int(num_offspring * epsilon_decay)
+        for _ in range(explore_samples):
+            random_strategy = np.random.choice(self.strategy_names)
+            allocation[random_strategy] += 1
+
+        exploit_samples = num_offspring - explore_samples
+        best_strategies = sorted(mean_rewards.keys(), key=lambda k: mean_rewards[k], reverse=True)
+
+        for i in range(exploit_samples):
+            strategy_idx = i % min(3, self.num_strategies)
+            allocation[best_strategies[strategy_idx]] += 1
+
+        return allocation
+
+    def update_rewards(self, strategy_name, samples_generated, victim_predictions,
+                      predicted_classes, generation, class_distribution):
+        """Update rewards for a strategy based on quality of generated samples"""
+        if samples_generated == 0:
+            return
+
+        rewards_components = {}
+
+        if victim_predictions is not None:
+            probs = torch.softmax(victim_predictions, dim=1)
+            max_probs = probs.max(dim=1)[0]
+            mean_confidence = max_probs.mean().item()
+            confidence_reward = (mean_confidence - 0.5) / 0.5
+            confidence_reward = max(0.0, min(1.0, confidence_reward))
+            rewards_components['confidence'] = confidence_reward
+        else:
+            rewards_components['confidence'] = 0.0
+
+        if predicted_classes is not None and class_distribution is not None:
+            num_classes = len(class_distribution)
+            ideal_count = sum(class_distribution.values()) / num_classes if num_classes > 0 else 1
+
+            balance_scores = []
+            for cls in predicted_classes:
+                current_count = class_distribution.get(cls, 0)
+                if current_count < ideal_count:
+                    balance_scores.append(1.0 - current_count / (ideal_count + 1e-6))
+                else:
+                    balance_scores.append(0.0)
+
+            balance_reward = np.mean(balance_scores) if len(balance_scores) > 0 else 0.0
+            rewards_components['class_balance'] = balance_reward
+        else:
+            rewards_components['class_balance'] = 0.0
+
+        if predicted_classes is not None and len(predicted_classes) > 1:
+            unique, counts = np.unique(predicted_classes, return_counts=True)
+            probs_dist = counts / counts.sum()
+            entropy = -np.sum(probs_dist * np.log(probs_dist + 1e-10))
+            max_entropy = np.log(len(unique))
+            diversity_reward = entropy / (max_entropy + 1e-10) if max_entropy > 0 else 0.0
+            rewards_components['diversity'] = diversity_reward
+        else:
+            rewards_components['diversity'] = 0.0
+
+        if victim_predictions is not None:
+            probs = torch.softmax(victim_predictions, dim=1)
+            max_probs = probs.max(dim=1)[0]
+            confidence_variance = max_probs.std().item()
+            novelty_reward = min(1.0, confidence_variance * 2)
+            rewards_components['novelty'] = novelty_reward
+        else:
+            rewards_components['novelty'] = 0.0
+
+        weights = {
+            'confidence': 0.4,
+            'class_balance': 0.3,
+            'diversity': 0.2,
+            'novelty': 0.1
+        }
+
+        total_reward = sum(rewards_components[key] * weights[key]
+                          for key in rewards_components.keys())
+
+        self.rewards[strategy_name].append(total_reward)
+        self.counts[strategy_name] += samples_generated
+        self.total_samples += samples_generated
+
+        if total_reward > 0.5:
+            self.alpha[strategy_name] += samples_generated * (total_reward - 0.5)
+        else:
+            self.beta[strategy_name] += samples_generated * (0.5 - total_reward)
+
+        self.generation_stats.append({
+            'generation': generation,
+            'strategy': strategy_name,
+            'reward': total_reward,
+            'components': rewards_components,
+            'samples': samples_generated
+        })
+
+    def get_statistics(self):
+        """Get current bandit statistics"""
+        stats = {
+            'strategy_counts': dict(self.counts),
+            'mean_rewards': {name: np.mean(self.rewards[name]) if len(self.rewards[name]) > 0 else 0.0
+                           for name in self.strategy_names},
+            'recent_rewards': {name: list(self.rewards[name])
+                             for name in self.strategy_names},
+            'total_samples': self.total_samples
+        }
+
+        if self.algorithm == 'thompson':
+            stats['thompson_params'] = {
+                name: {'alpha': self.alpha[name], 'beta': self.beta[name]}
+                for name in self.strategy_names
+            }
+
+        return stats
+
+    def print_status(self, generation):
+        """Print current status of the bandit"""
+        print(f"\n{'='*80}")
+        print(f"MULTI-ARMED BANDIT STATUS - Generation {generation}")
+        print(f"{'='*80}")
+        print(f"Algorithm: {self.algorithm.upper()}")
+        print(f"\nStrategy Performance:")
+        print(f"{'Strategy':<25} {'Samples':>10} {'Mean Reward':>12} {'Recent':>15}")
+        print(f"{'-'*80}")
+
+        stats = self.get_statistics()
+        for name in self.strategy_names:
+            count = stats['strategy_counts'].get(name, 0)
+            mean_reward = stats['mean_rewards'].get(name, 0.0)
+            recent = stats['recent_rewards'].get(name, [])
+            recent_str = f"{recent[-1]:.3f}" if len(recent) > 0 else "N/A"
+
+            print(f"{name:<25} {count:>10} {mean_reward:>12.3f} {recent_str:>15}")
+
+        print(f"{'='*80}\n")
+
+# ============================================
+# ADAPTIVE BANDIT MUTATION
+# ============================================
+
+def adaptive_bandit_mutation(top_k_population, population_size, search_spread,
+                            generation, max_generations, strategy_allocation):
+    """Apply mutations according to bandit-allocated strategy mix"""
+    new_population = [x[0] for x in top_k_population]
+    n_parents = len(new_population)
+    device = new_population[0].device
+
+    offspring = []
+    strategy_sample_map = {name: [] for name in strategy_allocation.keys()}
+
+    current_offspring_idx = 0
+
+    for strategy_name, num_samples in strategy_allocation.items():
+        if num_samples == 0:
+            continue
+
+        for _ in range(num_samples):
+            try:
+                if strategy_name == 'perlin_warp':
+                    parent = random.choice(new_population)
+                    parent_denorm = denormalize_from_model(parent)
+                    child_denorm = perlin_warp(parent_denorm,
+                                              scale=random.uniform(20, 50),
+                                              strength=random.uniform(10, 40))
+
+                elif strategy_name == 'color_shift':
+                    parent = random.choice(new_population)
+                    parent_denorm = denormalize_from_model(parent)
+                    child_denorm = psychedelic_color_shift(parent_denorm)
+
+                elif strategy_name == 'swirl':
+                    parent = random.choice(new_population)
+                    parent_denorm = denormalize_from_model(parent)
+                    child_denorm = swirl_transform(parent_denorm,
+                                                   strength=random.uniform(0.5, 3.0))
+
+                elif strategy_name == 'organic_mix':
+                    p1 = random.choice(new_population)
+                    p2 = random.choice(new_population)
+                    p1_denorm = denormalize_from_model(p1)
+                    p2_denorm = denormalize_from_model(p2)
+                    child_denorm = organic_region_mix(p1_denorm, p2_denorm,
+                                                      num_blobs=random.randint(3, 8))
+
+                elif strategy_name == 'kaleidoscope':
+                    parent = random.choice(new_population)
+                    parent_denorm = denormalize_from_model(parent)
+                    child_denorm = kaleidoscope_mutation(parent_denorm,
+                                                         num_sectors=random.choice([3, 4, 6, 8]))
+
+                elif strategy_name == 'spectral_shift':
+                    parent = random.choice(new_population)
+                    parent_denorm = denormalize_from_model(parent)
+                    child_denorm = spectral_shift(parent_denorm)
+
+                elif strategy_name == 'smooth_noise':
+                    parent = random.choice(new_population)
+                    parent_denorm = denormalize_from_model(parent)
+                    child_denorm = smooth_noise_mutation(parent_denorm, strength=0.05)
+
+                elif strategy_name == 'geometric':
+                    parent = random.choice(new_population)
+                    parent_denorm = denormalize_from_model(parent)
+                    child_denorm = geometric_mutation(parent_denorm)
+
+                elif strategy_name == 'photometric':
+                    parent = random.choice(new_population)
+                    parent_denorm = denormalize_from_model(parent)
+                    child_denorm = photometric_jitter(parent_denorm, brightness=0.2, contrast=0.2)
+
+                elif strategy_name == 'gradient_blend':
+                    p1 = random.choice(new_population)
+                    p2 = random.choice(new_population)
+                    p1_denorm = denormalize_from_model(p1)
+                    p2_denorm = denormalize_from_model(p2)
+                    child_denorm = gradient_blend(p1_denorm, p2_denorm)
+
+                else:
+                    parent = random.choice(new_population)
+                    child_denorm = denormalize_from_model(parent)
+
+                child_denorm = torch.clamp(child_denorm, 0, 1)
+
+                expected_shape = (1, 3, IMAGE_SIZE, IMAGE_SIZE)
+                if child_denorm.shape != expected_shape:
+                    if child_denorm.dim() == 3:
+                        child_denorm = child_denorm.unsqueeze(0)
+                    if child_denorm.shape[1] != 3 and child_denorm.shape[0] == 3:
+                        child_denorm = child_denorm.unsqueeze(0)
+                    if child_denorm.shape != expected_shape:
+                        logger.warning(f"Shape mismatch in {strategy_name}: got {child_denorm.shape}, expected {expected_shape}. Using parent.")
+                        parent = random.choice(new_population)
+                        child_denorm = denormalize_from_model(parent)
+
+                child = normalize_for_model(child_denorm)
+                offspring.append(child)
+
+                sample_idx = n_parents + current_offspring_idx
+                strategy_sample_map[strategy_name].append(sample_idx)
+                current_offspring_idx += 1
+
+            except Exception as e:
+                logger.warning(f"Error in {strategy_name} mutation: {e}")
+                parent = random.choice(new_population)
+                offspring.append(parent.clone())
+                sample_idx = n_parents + current_offspring_idx
+                strategy_sample_map[strategy_name].append(sample_idx)
+                current_offspring_idx += 1
+
+    final_population = new_population + offspring
+
+    return final_population, strategy_sample_map
+
+# ============================================
+# MUTATION
+# ============================================
+
+def improved_mutation(top_k_population, population_size, search_spread, generation):
+    """Mutation operations for RGB images (GPU-optimized)."""
+    new_population = [x[0] for x in top_k_population]
+    n_offspring = population_size - len(new_population)
+
+    device = new_population[0].device if len(new_population) > 0 else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    base_strength = max(0.05, 1.0 / (search_spread * (1 + generation * 0.1)))
+    offspring = []
+
+    n_fourier = int(n_offspring * 0.35)
+    n_gaussian = int(n_offspring * 0.25)
+    n_crossover = int(n_offspring * 0.20)
+
+    for _ in range(n_fourier):
+        parent = random.choice(new_population)
+        parent_denorm = denormalize_from_model(parent)
+        noise = generate_fourier_noise(parent.shape, beta_range=(1.0, 2.5), device=parent.device)
+        noise = (noise - 0.5) * base_strength * 2
+        child_denorm = parent_denorm + noise
+        child_denorm = torch.clamp(child_denorm, 0, 1)
+        child = normalize_for_model(child_denorm)
+        offspring.append(child)
+
+    for _ in range(n_gaussian):
+        parent = random.choice(new_population)
+        parent_denorm = denormalize_from_model(parent)
+        noise = torch.randn_like(parent_denorm, device=parent.device) * base_strength
+        child_denorm = torch.clamp(parent_denorm + noise, 0, 1)
+        child = normalize_for_model(child_denorm)
+        offspring.append(child)
+
+    for _ in range(n_crossover):
+        p1 = random.choice(new_population)
+        p2 = random.choice(new_population)
+        p1_denorm = denormalize_from_model(p1)
+        p2_denorm = denormalize_from_model(p2)
+        alpha = torch.rand(1, device=p1.device).item()
+        child_denorm = alpha * p1_denorm + (1 - alpha) * p2_denorm
+        child = normalize_for_model(child_denorm)
+        offspring.append(child)
+
+    n_remaining = n_offspring - len(offspring)
+    for _ in range(n_remaining):
+        fresh = generate_fourier_noise((1, NUM_CHANNELS, IMAGE_SIZE, IMAGE_SIZE), device=device)
+        fresh_normalized = normalize_for_model(fresh)
+        offspring.append(fresh_normalized)
+
+    return new_population + offspring
+
+# ============================================
+# MEMORY MONITORING FUNCTIONS
+# ============================================
+
+def get_ram_usage_gb():
+    """Get current RAM usage in GB."""
+    process = psutil.Process(os.getpid())
+    ram_bytes = process.memory_info().rss
+    return ram_bytes / (1024 ** 3)
+
+def get_system_ram_gb():
+    """Get total system RAM usage in GB."""
+    ram = psutil.virtual_memory()
+    return ram.used / (1024 ** 3), ram.total / (1024 ** 3)
+
+def get_vram_usage_gb():
+    """Get current VRAM usage in GB for all GPUs."""
+    if not torch.cuda.is_available():
+        return 0.0, 0.0, 0.0
+
+    allocated = torch.cuda.memory_allocated() / (1024 ** 3)
+    reserved = torch.cuda.memory_reserved() / (1024 ** 3)
+
+    total_vram = 0.0
+    for i in range(torch.cuda.device_count()):
+        total_vram += torch.cuda.get_device_properties(i).total_memory / (1024 ** 3)
+
+    return allocated, reserved, total_vram
+
+def get_cgroup_memory_limit_gb():
+    """Get memory limit from cgroup (relevant for SLURM jobs)."""
+    try:
+        if os.path.exists('/sys/fs/cgroup/memory.max'):
+            with open('/sys/fs/cgroup/memory.max', 'r') as f:
+                limit = f.read().strip()
+                if limit != 'max':
+                    return int(limit) / (1024**3)
+
+        if os.path.exists('/sys/fs/cgroup/memory/memory.limit_in_bytes'):
+            with open('/sys/fs/cgroup/memory/memory.limit_in_bytes', 'r') as f:
+                limit = int(f.read().strip())
+                if limit < (1 << 62):
+                    return limit / (1024**3)
+    except:
+        pass
+    return None
+
+def print_memory_stats(prefix=""):
+    """Print comprehensive memory statistics."""
+    process_ram = get_ram_usage_gb()
+    system_ram_used, system_ram_total = get_system_ram_gb()
+
+    memory_str = f"{prefix}RAM: Process={process_ram:.2f}GB, System={system_ram_used:.2f}/{system_ram_total:.2f}GB"
+
+    cgroup_limit = get_cgroup_memory_limit_gb()
+    if cgroup_limit:
+        memory_str += f" [CGroup Limit: {cgroup_limit:.2f}GB]"
+
+    if torch.cuda.is_available():
+        vram_allocated, vram_reserved, vram_total = get_vram_usage_gb()
+        memory_str += f" | VRAM: Alloc={vram_allocated:.2f}GB, Reserved={vram_reserved:.2f}GB, Total={vram_total:.2f}GB"
+
+    print(memory_str)
+    return process_ram, system_ram_used, vram_allocated if torch.cuda.is_available() else 0.0
+
+# ============================================
+# HELPER FUNCTIONS
+# ============================================
+
+def save_tensor_list_to_file(tensor_list, file_path, save_mode='full', chunk_size=1000):
+    """Save tensor list with configurable compression in chunks to reduce memory usage."""
+    import shutil
+
+    logger.info(f"Saving {len(tensor_list)} samples in chunks of {chunk_size}...")
+
+    num_chunks = (len(tensor_list) + chunk_size - 1) // chunk_size
+
+    for chunk_idx in range(num_chunks):
+        start_idx = chunk_idx * chunk_size
+        end_idx = min(start_idx + chunk_size, len(tensor_list))
+        chunk = tensor_list[start_idx:end_idx]
+
+        logger.info(f"  Saving chunk {chunk_idx + 1}/{num_chunks} (samples {start_idx}-{end_idx})...")
+
+        chunk_file_path = f"{file_path}_chunk{chunk_idx}"
+
+        if save_mode in ['minimal', 'compressed']:
+            tensor_array_input = [x[0].detach().cpu().half().numpy() for x in chunk]
+            tensor_array_labels = [x[1].detach().cpu().float().half().numpy() if isinstance(x[1], torch.Tensor) else np.array(x[1]) for x in chunk]
+        else:
+            tensor_array_input = [x[0].detach().cpu().numpy() for x in chunk]
+            tensor_array_labels = [x[1].detach().cpu().float().numpy() if isinstance(x[1], torch.Tensor) else np.array(x[1]) for x in chunk]
+
+        if save_mode in ['minimal', 'compressed']:
+            temp_input = chunk_file_path + "_input_temp.npy"
+            temp_labels = chunk_file_path + "_labels_temp.npy"
+
+            np.save(temp_input, tensor_array_input)
+            np.save(temp_labels, tensor_array_labels)
+
+            with open(temp_input, 'rb') as f_in:
+                with gzip.open(chunk_file_path + "_input.npy.gz", 'wb', compresslevel=5) as f_out:
+                    shutil.copyfileobj(f_in, f_out)
+
+            with open(temp_labels, 'rb') as f_in:
+                with gzip.open(chunk_file_path + "_labels.npy.gz", 'wb', compresslevel=5) as f_out:
+                    shutil.copyfileobj(f_in, f_out)
+
+            os.remove(temp_input)
+            os.remove(temp_labels)
+        else:
+            np.save(chunk_file_path + "_input", tensor_array_input)
+            np.save(chunk_file_path + "_labels", tensor_array_labels)
+
+        del tensor_array_input, tensor_array_labels, chunk
+        gc.collect()
+
+    logger.info(f"  Saved all {num_chunks} chunks successfully")
+
+
+def load_population_from_disk(file_path, save_mode='full', use_gpu=True, batch_size=1000):
+    """Load population from disk to GPU/CPU (optimized chunked loading)."""
+    device = torch.device("cuda" if (torch.cuda.is_available() and use_gpu) else "cpu")
+
+    try:
+        import glob as glob_module
+        if save_mode in ['minimal', 'compressed']:
+            chunk_pattern = file_path + "_chunk*_input.npy.gz"
+        else:
+            chunk_pattern = file_path + "_chunk*_input.npy"
+
+        chunk_files = glob_module.glob(chunk_pattern)
+        if chunk_files:
+            import re
+            def extract_chunk_num(filepath):
+                match = re.search(r'_chunk(\d+)_', filepath)
+                return int(match.group(1)) if match else 0
+            chunk_files = sorted(chunk_files, key=extract_chunk_num)
+
+        if len(chunk_files) == 0:
+            logger.warning(f"No chunk files found for pattern: {chunk_pattern}")
+            logger.info("Trying legacy single-file format...")
+            if save_mode in ['minimal', 'compressed']:
+                if not os.path.exists(file_path + "_input.npy.gz"):
+                    return None
+                with gzip.open(file_path + "_input.npy.gz", 'rb') as f:
+                    inputs_arr = np.load(f, allow_pickle=True)
+                with gzip.open(file_path + "_labels.npy.gz", 'rb') as f:
+                    labels_arr = np.load(f, allow_pickle=True)
+            else:
+                if not os.path.exists(file_path + "_input.npy"):
+                    return None
+                inputs_arr = np.load(file_path + "_input.npy", allow_pickle=True)
+                labels_arr = np.load(file_path + "_labels.npy", allow_pickle=True)
+
+            cur_dataset = []
+            total_samples = len(inputs_arr)
+            logger.info(f"Loading {total_samples} samples from legacy single file...")
+
+            for batch_start in range(0, total_samples, batch_size):
+                batch_end = min(batch_start + batch_size, total_samples)
+
+                for i in range(batch_start, batch_end):
+                    img_tensor = torch.from_numpy(inputs_arr[i]).float().to(device)
+                    if img_tensor.dim() == 3:
+                        img_tensor = img_tensor.unsqueeze(0)
+
+                    pred_tensor = torch.from_numpy(labels_arr[i]).float().to(device)
+                    if pred_tensor.dim() == 1:
+                        pred_tensor = pred_tensor.unsqueeze(0)
+
+                    cur_dataset.append((img_tensor, pred_tensor))
+
+                if batch_end % 5000 == 0 or batch_end == total_samples:
+                    print(f"    Loaded {batch_end}/{total_samples} samples to {device.type.upper()}...")
+
+            del inputs_arr, labels_arr
+            gc.collect()
+            return cur_dataset
+
+        logger.info(f"Found {len(chunk_files)} chunk files, loading in sequence...")
+        cur_dataset = []
+        total_loaded = 0
+
+        for chunk_idx, chunk_input_file in enumerate(chunk_files):
+            if save_mode in ['minimal', 'compressed']:
+                chunk_labels_file = chunk_input_file.replace("_input.npy.gz", "_labels.npy.gz")
+            else:
+                chunk_labels_file = chunk_input_file.replace("_input.npy", "_labels.npy")
+
+            logger.info(f"  Loading chunk {chunk_idx + 1}/{len(chunk_files)}...")
+
+            if save_mode in ['minimal', 'compressed']:
+                with gzip.open(chunk_input_file, 'rb') as f:
+                    inputs_arr = np.load(f, allow_pickle=True)
+                with gzip.open(chunk_labels_file, 'rb') as f:
+                    labels_arr = np.load(f, allow_pickle=True)
+            else:
+                inputs_arr = np.load(chunk_input_file, allow_pickle=True)
+                labels_arr = np.load(chunk_labels_file, allow_pickle=True)
+
+            for i in range(len(inputs_arr)):
+                img_tensor = torch.from_numpy(inputs_arr[i]).float().to(device)
+                if img_tensor.dim() == 3:
+                    img_tensor = img_tensor.unsqueeze(0)
+
+                pred_tensor = torch.from_numpy(labels_arr[i]).float().to(device)
+                if pred_tensor.dim() == 1:
+                    pred_tensor = pred_tensor.unsqueeze(0)
+
+                cur_dataset.append((img_tensor, pred_tensor))
+
+            total_loaded += len(inputs_arr)
+
+            del inputs_arr, labels_arr
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            logger.info(f"    Loaded chunk {chunk_idx + 1}, total samples so far: {total_loaded}")
+
+        logger.info(f"Successfully loaded {total_loaded} samples from {len(chunk_files)} chunks")
+        return cur_dataset
+
+    except Exception as e:
+        logger.error(f"Error loading population from disk: {e}")
+        print(f"Error loading population from disk: {e}")
+        import traceback
+        traceback.print_exc()
+        return None
+
+# ============================================
+# MODELS - CIFAR-100 WideResNet
+# ============================================
+
+class WideResNetCIFAR100Victim(nn.Module):
+    """WideResNet model for CIFAR-100 (100 classes, RGB, 32x32).
+
+    Loads the pretrained WideResNet model from the saved checkpoint.
+    """
+    def __init__(self, model_path=CIFAR100_MODEL_PATH, n_outputs=NUM_CLASSES):
+        super(WideResNetCIFAR100Victim, self).__init__()
+        self.name = "victim_model"
+        self.num_classes = n_outputs
+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+        # Load WideResNet model from saved checkpoint
+        try:
+            from pytorch_ood.model import WideResNet
+            checkpoint = torch.load(model_path, map_location=self.device)
+            self.model = WideResNet(num_classes=checkpoint['num_classes'], pretrained=None)
+            self.model.load_state_dict(checkpoint['model_state_dict'])
+            print(f"Loaded WideResNet model from {model_path}")
+            print(f"  Test accuracy: {checkpoint.get('test_accuracy', 'N/A')}")
+        except Exception as e:
+            print(f"Error loading model from {model_path}: {e}")
+            print("Attempting to load pretrained model from pytorch-ood...")
+            from pytorch_ood.model import WideResNet
+            self.model = WideResNet(num_classes=n_outputs, pretrained="cifar100-pt")
+            print("Loaded WideResNet model from pytorch-ood")
+
+        self.model = self.model.to(self.device)
+        self.model.eval()
+
+    def forward(self, x):
+        if isinstance(x, np.ndarray):
+            x = torch.tensor(x)
+        x = x.to(self.device)
+
+        # WideResNet returns logits directly
+        return self.model(x)
+
+# ============================================
+# GENERATION MEMORY - MULTI-PATH EXPLORATION
+# ============================================
+
+class GenerationMemory:
+    """
+    Memory brain that tracks class statistics and sample quality across generations.
+    Enables strategic sampling from historical generations to maintain class diversity
+    while preserving focus on decision boundary exploration.
+    """
+
+    def __init__(self, num_classes: int, enable_multipath: bool = True):
+        self.num_classes = num_classes
+        self.enable_multipath = enable_multipath
+
+        self.generation_stats = {}
+        self.class_generation_map = defaultdict(list)
+        self.class_last_seen = {}
+        self.class_best_generation = {}
+
+        self.minimum_generation = Config.instance.get('multipath_minimum_generation', 3)
+        self.missing_class_threshold = Config.instance.get('multipath_missing_threshold', 5)
+        self.dominance_multiplier = Config.instance.get('multipath_dominance_multiplier', 3.0)
+        self.injection_ratio = Config.instance.get('multipath_injection_ratio', 0.10)
+        self.fitness_percentile_threshold = 0.20
+
+        self.k = None
+        self.cache_ratio = None
+        self.samples_per_class_cache = None
+
+    def record_generation(self, generation: int, population, fitnesses, file_path: str):
+        """Record statistics for a generation."""
+        if not self.enable_multipath:
+            return
+
+        predictions = torch.cat([item[1] for item in population], dim=0)
+
+        if self.num_classes == 0 and predictions.shape[1] > 0:
+            self.num_classes = predictions.shape[1]
+            print(f"GenerationMemory: Inferred {self.num_classes} classes from prediction tensor")
+        predicted_classes = torch.argmax(predictions, dim=1).cpu().numpy()
+        max_probs = torch.max(predictions, dim=1)[0].cpu().numpy()
+
+        class_stats = {}
+        for class_id in range(self.num_classes):
+            class_mask = predicted_classes == class_id
+            class_count = np.sum(class_mask)
+
+            if class_count > 0:
+                class_indices = np.where(class_mask)[0].tolist()
+                class_fitnesses = [fitnesses[i] for i in class_indices]
+
+                sorted_indices = sorted(class_indices, key=lambda i: fitnesses[i])
+                top_n = max(1, int(len(sorted_indices) * self.fitness_percentile_threshold))
+                best_sample_indices = sorted_indices[:top_n]
+
+                class_stats[class_id] = {
+                    'count': int(class_count),
+                    'avg_fitness': float(np.mean(class_fitnesses)),
+                    'min_fitness': float(np.min(class_fitnesses)),
+                    'avg_confidence': float(np.mean(max_probs[class_mask])),
+                    'best_sample_indices': best_sample_indices,
+                    'all_indices': class_indices
+                }
+
+                self.class_generation_map[class_id].append(generation)
+                self.class_last_seen[class_id] = generation
+
+                avg_fitness = class_stats[class_id]['avg_fitness']
+                if class_id not in self.class_best_generation or avg_fitness < self.class_best_generation[class_id][1]:
+                    self.class_best_generation[class_id] = (generation, avg_fitness)
+
+        self.generation_stats[generation] = {
+            'file_path': file_path,
+            'class_stats': class_stats,
+            'total_samples': len(population),
+            'avg_fitness': float(np.mean(fitnesses)),
+            'unique_classes': len(class_stats)
+        }
+
+        # Save best samples per class for fast injection later
+        self._save_best_samples_cache(generation, population, class_stats, file_path)
+
+    def _save_best_samples_cache(self, generation: int, population, class_stats: dict, file_path: str):
+        """
+        Save a compact cache of best samples per class for fast loading during injection.
+        This avoids loading all chunks just to extract a few samples.
+        """
+        try:
+            cache_path = file_path + "_best_per_class.pt"
+            best_samples_dict = {}
+
+            max_to_save = self.samples_per_class_cache if self.samples_per_class_cache is not None else 500
+            for class_id, stats in class_stats.items():
+                best_indices = stats['best_sample_indices'][:max_to_save]
+
+                best_samples_list = []
+                for idx in best_indices:
+                    if idx < len(population):
+                        input_tensor, prediction_tensor = population[idx]
+                        best_samples_list.append({
+                            'input': input_tensor.cpu(),
+                            'prediction': prediction_tensor.cpu(),
+                            'fitness': stats['avg_fitness']
+                        })
+
+                if len(best_samples_list) > 0:
+                    best_samples_dict[class_id] = best_samples_list
+
+            torch.save(best_samples_dict, cache_path)
+
+        except Exception as e:
+            print(f"Warning: Failed to save best samples cache for generation {generation}: {e}")
+
+    def detect_class_dominance(self, generation: int, population):
+        """
+        Detect if certain classes dominate and identify underrepresented classes.
+        """
+        predictions = torch.cat([item[1] for item in population], dim=0)
+
+        if self.num_classes == 0 and predictions.shape[1] > 0:
+            self.num_classes = predictions.shape[1]
+            print(f"GenerationMemory: Inferred {self.num_classes} classes from prediction tensor")
+
+        if self.num_classes <= 0:
+            return {'should_inject': False, 'reason': f'Invalid num_classes={self.num_classes}', 'missing_classes': []}
+
+        if not self.enable_multipath or generation < self.minimum_generation:
+            return {'should_inject': False, 'reason': f'Too early (gen {generation} < {self.minimum_generation}) or multipath disabled', 'missing_classes': []}
+
+        predicted_classes = torch.argmax(predictions, dim=1).cpu().numpy()
+
+        class_counts = defaultdict(int)
+        for cls in predicted_classes:
+            class_counts[cls] += 1
+
+        total_samples = len(predicted_classes)
+        expected_ratio = 1.0 / self.num_classes
+        dominance_threshold = expected_ratio * self.dominance_multiplier
+        expected_count = total_samples / self.num_classes if self.num_classes > 0 else 0
+
+        max_class = max(class_counts, key=class_counts.get) if class_counts else -1
+        max_class_ratio = class_counts[max_class] / total_samples if total_samples > 0 else 0
+
+        if generation >= 3:
+            print(f"[DEBUG] Gen {generation} - num_classes={self.num_classes}, expected_count={expected_count:.1f}, dominance_threshold={dominance_threshold:.2%}")
+
+        underrepresented_classes = []
+        overrepresented_classes = []
+
+        for class_id in range(self.num_classes):
+            current_count = class_counts.get(class_id, 0)
+            if current_count < expected_count * 0.7:
+                underrepresented_classes.append(class_id)
+            elif current_count > expected_count * 2.0:
+                overrepresented_classes.append(class_id)
+
+        dominant_classes = []
+        dominant_class_info = []
+        for class_id in overrepresented_classes:
+            class_ratio = class_counts[class_id] / total_samples
+            class_over_rep = class_ratio / expected_ratio if expected_ratio > 0 else 0
+            if class_ratio > dominance_threshold:
+                dominant_classes.append(class_id)
+                dominant_class_info.append({
+                    'class_id': class_id,
+                    'ratio': class_ratio,
+                    'count': class_counts[class_id],
+                    'over_representation': class_over_rep
+                })
+
+        dominant_class_info.sort(key=lambda x: x['over_representation'], reverse=True)
+
+        if len(dominant_classes) > 0:
+            total_dominant_samples = sum([info['count'] for info in dominant_class_info])
+            aggregate_over_rep = sum([info['over_representation'] * info['count'] for info in dominant_class_info]) / total_dominant_samples
+        else:
+            aggregate_over_rep = 0
+
+        if generation >= 3:
+            print(f"[DEBUG] Gen {generation} - Found {len(underrepresented_classes)} underrepresented, {len(dominant_classes)} dominant classes")
+            if len(dominant_classes) > 0:
+                top_3 = dominant_class_info[:3]
+                top_3_str = [(x['class_id'], f"{x['ratio']:.1%}") for x in top_3]
+                print(f"[DEBUG] Gen {generation} - Top dominant: {top_3_str}")
+
+        should_inject = (len(dominant_classes) > 0 and len(underrepresented_classes) > 0)
+
+        if len(dominant_classes) > 0:
+            if len(dominant_classes) == 1:
+                reason = f"Class {dominant_classes[0]}: {dominant_class_info[0]['ratio']:.1%} ({dominant_class_info[0]['over_representation']:.1f}x over), Underrepresented: {len(underrepresented_classes)} classes"
+            else:
+                top_class = dominant_class_info[0]
+                reason = f"{len(dominant_classes)} dominant classes (top: Class {top_class['class_id']} at {top_class['ratio']:.1%}, {top_class['over_representation']:.1f}x over), Underrepresented: {len(underrepresented_classes)} classes"
+        else:
+            reason = f"No dominant classes, Underrepresented: {len(underrepresented_classes)} classes"
+
+        return {
+            'should_inject': should_inject,
+            'dominant_classes': dominant_classes,
+            'dominant_class_info': dominant_class_info,
+            'dominant_class': int(max_class),
+            'dominant_ratio': float(max_class_ratio),
+            'expected_ratio': float(expected_ratio),
+            'dominance_threshold': float(dominance_threshold),
+            'over_representation': float(aggregate_over_rep),
+            'missing_classes': underrepresented_classes,
+            'unique_classes_now': len(class_counts),
+            'reason': reason
+        }
+
+    def get_historical_samples_for_injection(self, target_classes, num_samples: int):
+        """
+        Load high-quality historical samples for underrepresented classes.
+        Randomly samples from MULTIPLE generations for diversity.
+        """
+        if not self.enable_multipath or len(target_classes) == 0:
+            print(f"   [DEBUG] get_historical_samples: early return - multipath={self.enable_multipath}, target_classes={len(target_classes)}")
+            return None
+
+        samples_to_load = []
+        samples_per_class = max(1, num_samples // len(target_classes))
+
+        print(f"   [DEBUG] Looking for historical samples: {len(target_classes)} classes, {samples_per_class} per class")
+        print(f"   [DEBUG] class_generation_map has {len(self.class_generation_map)} classes tracked")
+        print(f"   [DEBUG] generation_stats has {len(self.generation_stats)} generations recorded")
+
+        for class_id in target_classes:
+            available_generations = self.class_generation_map.get(class_id, [])
+
+            if len(available_generations) == 0:
+                print(f"   [DEBUG] Class {class_id} has no historical generations - skipping")
+                continue
+
+            valid_generations = [g for g in available_generations if g in self.generation_stats]
+
+            if len(valid_generations) == 0:
+                print(f"   [DEBUG] Class {class_id} has no valid generations in stats - skipping")
+                continue
+
+            max_gen = max(valid_generations) if valid_generations else 1
+            weights = [(g / max_gen) ** 0.5 + 0.1 for g in valid_generations]
+
+            num_gens_to_sample = min(3, len(valid_generations))
+            sampled_generations = random.choices(valid_generations, weights=weights, k=num_gens_to_sample)
+            sampled_generations = list(set(sampled_generations))
+
+            samples_per_gen = max(1, samples_per_class // len(sampled_generations))
+
+            for gen in sampled_generations:
+                gen_stats = self.generation_stats[gen]
+                if class_id not in gen_stats['class_stats']:
+                    continue
+
+                class_stats = gen_stats['class_stats'][class_id]
+                available_indices = class_stats['best_sample_indices']
+
+                if len(available_indices) > samples_per_gen:
+                    selected_indices = random.sample(available_indices, samples_per_gen)
+                else:
+                    selected_indices = available_indices
+
+                samples_to_load.append({
+                    'generation': gen,
+                    'class_id': class_id,
+                    'indices': selected_indices,
+                    'file_path': gen_stats['file_path'],
+                    'avg_fitness': class_stats['avg_fitness']
+                })
+
+        if len(samples_to_load) == 0:
+            print(f"   [DEBUG] No samples to load - samples_to_load is empty")
+            return None
+
+        historical_samples = []
+        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        use_gpu = Config.instance.get('use_gpu_storage', True)
+
+        samples_by_generation = {}
+        for sample_info in samples_to_load:
+            gen = sample_info['generation']
+            if gen not in samples_by_generation:
+                samples_by_generation[gen] = []
+            samples_by_generation[gen].append(sample_info)
+
+        print(f"   [DEBUG] Loading from {len(samples_by_generation)} unique generations (using cached files)")
+
+        for gen, sample_infos in samples_by_generation.items():
+            try:
+                cache_path = sample_infos[0]['file_path'] + "_best_per_class.pt"
+
+                if os.path.exists(cache_path):
+                    best_samples_dict = torch.load(cache_path, map_location='cpu')
+
+                    for sample_info in sample_infos:
+                        class_id = sample_info['class_id']
+                        max_samples = self.samples_per_class_cache if self.samples_per_class_cache is not None else 500
+                        samples_needed = min(len(sample_info['indices']), max_samples)
+
+                        if class_id in best_samples_dict:
+                            class_samples = best_samples_dict[class_id][:samples_needed]
+
+                            for sample in class_samples:
+                                input_tensor = sample['input']
+                                prediction_tensor = sample['prediction']
+
+                                if use_gpu and torch.cuda.is_available():
+                                    input_tensor = input_tensor.to(device)
+                                    prediction_tensor = prediction_tensor.to(device)
+
+                                historical_samples.append((input_tensor, prediction_tensor, sample['fitness']))
+                else:
+                    print(f"   Warning: Cache file not found for generation {gen}, skipping")
+
+            except Exception as e:
+                print(f"Warning: Failed to load cached samples from generation {gen}: {e}")
+                continue
+
+        print(f"   [DEBUG] Loaded {len(historical_samples)} samples from cache files")
+
+        if len(historical_samples) > 1:
+            random.shuffle(historical_samples)
+
+        return historical_samples if len(historical_samples) > 0 else None
+
+    def get_status_report(self, generation: int) -> str:
+        """Generate a status report for the memory brain."""
+        if not self.enable_multipath:
+            return "Multi-path exploration: DISABLED"
+
+        report = [
+            f"\n{'='*80}",
+            f"GENERATION MEMORY BRAIN STATUS - Generation {generation}",
+            f"{'='*80}",
+            f"Tracked generations: {len(self.generation_stats)}",
+            f"Classes discovered: {len(self.class_last_seen)}/{self.num_classes}",
+            f"\nClass Coverage:",
+        ]
+
+        for class_id in range(min(10, self.num_classes)):
+            if class_id in self.class_last_seen:
+                last_seen = self.class_last_seen[class_id]
+                best_gen, best_fitness = self.class_best_generation.get(class_id, (0, 0))
+                gens_since = generation - last_seen
+                report.append(f"  Class {class_id:2d}: Last seen gen {last_seen:3d} ({gens_since} ago), Best: gen {best_gen} (fitness={best_fitness:.4f})")
+            else:
+                report.append(f"  Class {class_id:2d}: Never seen")
+
+        if self.num_classes > 10:
+            report.append(f"  ... and {self.num_classes - 10} more classes")
+
+        report.append(f"{'='*80}\n")
+        return '\n'.join(report)
+
+
+# ============================================
+# GENETIC ALGORITHM - IMAGE GENERATION ONLY
+# ============================================
+
+class ImageGenerationGA:
+    def __init__(self, model, num_of_classes, model_name, use_bandit=False, enable_multipath=True):
+        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.model = model.to(self.device)
+        if torch.cuda.is_available():
+            self.model = nn.DataParallel(self.model)
+
+        self.query_counter = 0
+        self.avg_fitness = []
+        self.num_of_classes = num_of_classes
+        self.num_classes_inferred = False
+        self.model_name = model_name
+        self.class_coverage_history = []
+
+        self.archive = []
+        self.archive_size = 500
+
+        self.use_bandit = use_bandit
+        self.bandit = None
+        self.strategy_sample_map_history = []
+
+        self.memory_stats = []
+        self.peak_ram = 0.0
+        self.peak_vram = 0.0
+
+        self.enable_multipath = enable_multipath
+        self.generation_memory = GenerationMemory(num_of_classes, enable_multipath=enable_multipath)
+        if enable_multipath:
+            print(f"Multi-path exploration ENABLED - Memory brain initialized for {num_of_classes} classes")
+
+        self.injection_count = 0
+        self.total_injected_samples = 0
+
+    def generate_population(self, size, generations):
+        use_real = Config.instance.get('use_real_images', False)
+        real_dir = Config.instance.get('real_images_dir', None)
+        real_ratio = Config.instance.get('real_images_ratio', 1.0)
+        use_gpu = Config.instance.get('use_gpu_storage', True)
+        imagenet_batch_size = Config.instance.get('imagenet_batch_size', 500)
+
+        random_data = generate_initial_population(
+            size,
+            image_size=IMAGE_SIZE,
+            num_channels=NUM_CHANNELS,
+            use_real_images=use_real,
+            real_images_dir=real_dir,
+            real_images_ratio=real_ratio,
+            use_gpu=use_gpu,
+            batch_size=imagenet_batch_size,
+        )
+        population = self.predict_and_create_proxy_dataset(random_data, 0, generations)
+        return population
+
+    def predict_and_create_proxy_dataset(self, population, cur_generation, generations):
+        """Query the victim in small batches with memory-efficient inference."""
+        data_directory = Config.instance["data_directory"]
+        population_size = Config.instance["population_size"]
+        k = Config.instance["k"]
+        search_spread = Config.instance["search_spread"]
+        diversity_weight = Config.instance.get("diversity_weight", 0.0)
+        novelty_weight = Config.instance.get("novelty_weight", 0.0)
+        class_balance_weight = Config.instance.get("class_balance_weight", 0.0)
+
+        filename_gen_target = getattr(self, '_filename_gen_target', generations)
+
+        bandit_suffix = "_psychedelic_bandit" if self.use_bandit else ""
+        directory = f"{data_directory}/{self.model_name}_{population_size}_k{k}_spread{search_spread}_div{diversity_weight}_nov{novelty_weight}_bal{class_balance_weight}{bandit_suffix}/{generations}_generations"
+        os.makedirs(directory, exist_ok=True)
+
+        file_path = f"{directory}/Toward_proxy_dataset_confidence_{filename_gen_target}_batch_{cur_generation}"
+        save_mode = Config.instance.get("save_mode", "full")
+
+        import glob as glob_module
+        if save_mode in ['minimal', 'compressed']:
+            chunk_files = glob_module.glob(file_path + "_chunk*_input.npy.gz")
+            legacy_files_exist = (os.path.exists(file_path + "_input.npy.gz") and
+                                os.path.exists(file_path + "_labels.npy.gz"))
+            files_exist = len(chunk_files) > 0 or legacy_files_exist
+        else:
+            chunk_files = glob_module.glob(file_path + "_chunk*_input.npy")
+            legacy_files_exist = (os.path.exists(file_path + "_input.npy") and
+                                os.path.exists(file_path + "_labels.npy"))
+            files_exist = len(chunk_files) > 0 or legacy_files_exist
+
+        if files_exist:
+            print(f"Generation {cur_generation}: Found existing files, loading instead of regenerating...")
+
+            try:
+                use_gpu = Config.instance.get('use_gpu_storage', True)
+                cur_dataset = load_population_from_disk(file_path, save_mode=save_mode, use_gpu=use_gpu)
+
+                if cur_dataset is not None:
+                    # Check if loaded population matches expected size
+                    expected_size = len(population) if population is not None else population_size
+                    if len(cur_dataset) != expected_size:
+                        print(f"WARNING: Loaded {len(cur_dataset)} samples but expected {expected_size}")
+                        print(f"Regenerating generation {cur_generation} to match expected population size...")
+                        # Fall through to regeneration
+                        cur_dataset = None
+                    else:
+                        self.query_counter += len(cur_dataset)
+                        storage_type = "GPU VRAM" if use_gpu and torch.cuda.is_available() else "CPU RAM"
+                        print(f"Successfully loaded {len(cur_dataset)} samples from existing generation {cur_generation} to {storage_type}")
+
+                        if not self.num_classes_inferred:
+                            self.num_of_classes = cur_dataset[0][1].shape[1]
+                            self.num_classes_inferred = True
+                            print(f"Inferred number of classes from loaded data: {self.num_of_classes}")
+                            if self.enable_multipath and self.generation_memory.num_classes == 0:
+                                self.generation_memory.num_classes = self.num_of_classes
+                                print(f"Synced num_classes={self.num_of_classes} to GenerationMemory")
+
+                        gc.collect()
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+
+                        return cur_dataset
+
+                if cur_dataset is None:
+                    print(f"Warning: Failed to load existing files or size mismatch")
+                    print(f"Regenerating generation {cur_generation}...")
+
+            except Exception as e:
+                print(f"Warning: Failed to load existing files: {e}")
+                print(f"Regenerating generation {cur_generation}...")
+
+        max_batch_size = Config.instance["genetic_alg_prediction_max_batch_size"]
+        batch_size = min(max_batch_size, len(population))
+        model_prediction_list = []
+
+        if len(population) == 0 or batch_size == 0:
+            print("  Warning: Empty population, returning empty results")
+            return []
+
+        print(f"  Querying model with {len(population)} images in batches of {batch_size}...")
+
+        for i in range(0, len(population), batch_size):
+            batch = torch.cat(population[i:i + batch_size], dim=0).to(self.device)
+
+            if torch.cuda.is_available():
+                with torch.inference_mode(), torch.autocast(device_type='cuda', dtype=torch.bfloat16):
+                    batch_prediction = self.model(batch)
+            else:
+                with torch.inference_mode():
+                    batch_prediction = self.model(batch)
+
+            model_prediction_list.append(batch_prediction.detach())
+            del batch, batch_prediction
+
+            if (i // batch_size) % 10 == 0:
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+        model_prediction = torch.cat(model_prediction_list, dim=0)
+        del model_prediction_list
+        gc.collect()
+
+        self.query_counter += model_prediction.shape[0]
+
+        if not self.num_classes_inferred:
+            self.num_of_classes = model_prediction.shape[1]
+            self.num_classes_inferred = True
+            print(f"Inferred number of classes: {self.num_of_classes}")
+            if self.enable_multipath and self.generation_memory.num_classes == 0:
+                self.generation_memory.num_classes = self.num_of_classes
+                print(f"Synced num_classes={self.num_of_classes} to GenerationMemory")
+
+        list_of_confidence = list(torch.split(model_prediction, split_size_or_sections=1, dim=0))
+        cur_dataset = [(population[i], list_of_confidence[i]) for i in range(len(list_of_confidence))]
+
+        del list_of_confidence, model_prediction
+        gc.collect()
+
+        # POST-MUTATION BALANCING: Aggressively downsample dominant classes in full population
+        if self.enable_multipath and self.num_of_classes > 0 and cur_generation >= 2:
+            full_pop_classes = []
+            for img, pred in cur_dataset:
+                pred_class = torch.argmax(pred).item()
+                full_pop_classes.append(pred_class)
+
+            from collections import Counter
+            class_counts_full = Counter(full_pop_classes)
+            total_samples = len(cur_dataset)
+            expected_per_class = total_samples / self.num_of_classes
+
+            dominant_in_full = {c: cnt for c, cnt in class_counts_full.items()
+                               if cnt > expected_per_class * 2.0}
+
+            if dominant_in_full:
+                target_max = int(expected_per_class * 1.5)
+
+                samples_by_class = defaultdict(list)
+                for idx, (img, pred) in enumerate(cur_dataset):
+                    pred_class = full_pop_classes[idx]
+                    samples_by_class[pred_class].append((img, pred, idx))
+
+                balanced_dataset = []
+                total_removed = 0
+                removal_details = {}
+
+                for class_id in range(self.num_of_classes):
+                    class_samples = samples_by_class.get(class_id, [])
+                    if class_id in dominant_in_full and len(class_samples) > target_max:
+                        class_samples_sorted = sorted(class_samples,
+                                                     key=lambda x: torch.max(x[1]).item(),
+                                                     reverse=True)
+                        kept = class_samples_sorted[:target_max]
+                        removed = len(class_samples) - target_max
+                        total_removed += removed
+                        removal_details[class_id] = {'original': len(class_samples), 'kept': target_max, 'removed': removed}
+                        balanced_dataset.extend([(img, pred) for img, pred, idx in kept])
+                    else:
+                        balanced_dataset.extend([(img, pred) for img, pred, idx in class_samples])
+
+                if total_removed > 0:
+                    print(f"\n   POST-MUTATION BALANCING (full population):")
+                    print(f"      Target max per class: {target_max} (1.5x expected: {expected_per_class:.0f})")
+                    for class_id, details in sorted(removal_details.items(), key=lambda x: x[1]['removed'], reverse=True)[:5]:
+                        print(f"      Class {class_id}: {details['original']} -> {details['kept']} (removed {details['removed']})")
+                    print(f"      Total: {len(cur_dataset)} -> {len(balanced_dataset)} samples (removed {total_removed})")
+
+                    cur_dataset = balanced_dataset
+                    del balanced_dataset, samples_by_class
+                    gc.collect()
+
+        chunk_size = Config.instance.get('save_chunk_size', 4000)
+        save_tensor_list_to_file(cur_dataset, file_path, save_mode=save_mode, chunk_size=chunk_size)
+
+        keep_last_n = Config.instance.get("keep_last_n_generations", None)
+        if keep_last_n is not None and cur_generation >= keep_last_n:
+            gen_to_delete = cur_generation - keep_last_n
+            old_file_pattern = f"{directory}/Toward_proxy_dataset_confidence_{generations}_batch_{gen_to_delete}"
+
+            for ext in ["_input.npy", "_labels.npy", "_input.npy.gz", "_labels.npy.gz"]:
+                old_file = old_file_pattern + ext
+                if os.path.exists(old_file):
+                    os.remove(old_file)
+
+            chunk_patterns = [
+                old_file_pattern + "_chunk*_input.npy",
+                old_file_pattern + "_chunk*_labels.npy",
+                old_file_pattern + "_chunk*_input.npy.gz",
+                old_file_pattern + "_chunk*_labels.npy.gz"
+            ]
+            for pattern in chunk_patterns:
+                for old_chunk_file in glob_module.glob(pattern):
+                    if os.path.exists(old_chunk_file):
+                        os.remove(old_chunk_file)
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        return cur_dataset
+
+    def _apply_random_mutation(self, input_tensor, mutation_strategies):
+        """Apply a random mutation to an input tensor."""
+        strategy = random.choice(mutation_strategies)
+
+        input_denorm = denormalize_from_model(input_tensor)
+
+        try:
+            if strategy == 'perlin_warp':
+                mutated = perlin_warp(input_denorm,
+                                     scale=random.uniform(20, 50),
+                                     strength=random.uniform(10, 40))
+            elif strategy == 'color_shift':
+                mutated = psychedelic_color_shift(input_denorm)
+            elif strategy == 'swirl':
+                mutated = swirl_transform(input_denorm,
+                                         strength=random.uniform(0.5, 3.0))
+            elif strategy == 'organic_mix':
+                mutated = organic_region_mix(input_denorm, input_denorm,
+                                            num_blobs=random.randint(3, 8))
+            elif strategy == 'kaleidoscope':
+                mutated = kaleidoscope_mutation(input_denorm,
+                                               num_sectors=random.choice([3, 4, 6, 8]))
+            elif strategy == 'spectral_shift':
+                mutated = spectral_shift(input_denorm)
+            elif strategy == 'smooth_noise':
+                mutated = smooth_noise_mutation(input_denorm,
+                                               strength=random.uniform(0.03, 0.08))
+            elif strategy == 'geometric':
+                mutated = geometric_mutation(input_denorm,
+                                            max_rotation=random.randint(10, 20))
+            elif strategy == 'photometric':
+                mutated = photometric_jitter(input_denorm, brightness=0.2, contrast=0.2)
+            elif strategy == 'gradient_blend':
+                mutated = gradient_blend(input_denorm, input_denorm,
+                                        angle=random.uniform(0, 360))
+            else:
+                mutated = input_denorm
+
+            mutated_norm = normalize_for_model(mutated)
+            return mutated_norm
+
+        except Exception as e:
+            return input_tensor
+
+    def _find_last_completed_generation(self, directory, generations, save_mode):
+        """Find the last generation that was fully saved to disk.
+
+        Returns a tuple: (last_complete_gen, original_gen_target) where:
+        - last_complete_gen: generation number of the last complete generation, or -1 if none found
+        - original_gen_target: the original generations target used when files were saved
+        """
+        import glob as glob_module
+        import re
+
+        # First, discover what generation targets exist in the directory
+        if save_mode in ['minimal', 'compressed']:
+            all_files = glob_module.glob(f"{directory}/Toward_proxy_dataset_confidence_*_batch_*_chunk*_input.npy.gz")
+            if not all_files:
+                all_files = glob_module.glob(f"{directory}/Toward_proxy_dataset_confidence_*_batch_*_input.npy.gz")
+        else:
+            all_files = glob_module.glob(f"{directory}/Toward_proxy_dataset_confidence_*_batch_*_chunk*_input.npy")
+            if not all_files:
+                all_files = glob_module.glob(f"{directory}/Toward_proxy_dataset_confidence_*_batch_*_input.npy")
+
+        if not all_files:
+            return -1, generations
+
+        pattern = re.compile(r'Toward_proxy_dataset_confidence_(\d+)_batch_(\d+)')
+
+        gen_targets = set()
+        batches_by_target = {}
+
+        for f in all_files:
+            match = pattern.search(f)
+            if match:
+                gen_target = int(match.group(1))
+                batch_num = int(match.group(2))
+                gen_targets.add(gen_target)
+                if gen_target not in batches_by_target:
+                    batches_by_target[gen_target] = set()
+                batches_by_target[gen_target].add(batch_num)
+
+        if not gen_targets:
+            return -1, generations
+
+        best_target = None
+        best_max_batch = -1
+
+        for target in sorted(gen_targets, reverse=True):
+            batches = batches_by_target.get(target, set())
+            if batches:
+                max_batch = max(batches)
+                contiguous_max = -1
+                for b in range(max_batch + 1):
+                    if b in batches:
+                        contiguous_max = b
+                    else:
+                        break
+
+                if contiguous_max > best_max_batch:
+                    best_max_batch = contiguous_max
+                    best_target = target
+
+        if best_target is None or best_max_batch < 0:
+            return -1, generations
+
+        print(f"Found existing files with generation target {best_target}, batches 0-{best_max_batch}")
+        return best_max_batch, best_target
+
+    def run_genetic_algorithm(self, generations, k, epsilon, population_size, search_spread,
+                              diversity_weight=0.3, novelty_weight=0.2):
+        """Run the genetic algorithm for image generation with full multi-path exploration."""
+
+        # Initialize generation memory with k
+        if self.enable_multipath and not hasattr(self.generation_memory, 'k'):
+            self.generation_memory.k = k
+            self.generation_memory.cache_ratio = Config.instance.get('multipath_cache_ratio', 0.05)
+            self.generation_memory.samples_per_class_cache = int(k * self.generation_memory.cache_ratio)
+            print(f"Cache size: {self.generation_memory.samples_per_class_cache} samples per class (based on k={k})")
+
+        # Check if using disk-backed population
+        use_disk_population = Config.instance.get('use_disk_population', True)
+        keep_population_in_ram = Config.instance.get('keep_population_in_ram', False)
+        use_gpu = Config.instance.get('use_gpu_storage', True)
+        save_mode = Config.instance.get('save_mode', 'full')
+        data_directory = Config.instance["data_directory"]
+        class_balance_weight = Config.instance.get('class_balance_weight', 0.0)
+
+        bandit_suffix = "_psychedelic_bandit" if self.use_bandit else ""
+        directory = f"{data_directory}/{self.model_name}_{population_size}_k{k}_spread{search_spread}_div{diversity_weight}_nov{novelty_weight}_bal{class_balance_weight}{bandit_suffix}/{generations}_generations"
+        os.makedirs(directory, exist_ok=True)
+
+        storage_strategy = "GPU VRAM" if use_gpu and torch.cuda.is_available() else "CPU RAM"
+        if use_disk_population and not keep_population_in_ram:
+            storage_strategy = f"Disk-backed (loaded to {storage_strategy} on-demand)"
+
+        print(f"Population storage strategy: {storage_strategy}")
+        print(f"Population will be {'kept in memory' if keep_population_in_ram else 'cleared after each generation'}")
+        print()
+
+        # Initialize Multi-Armed Bandit if enabled
+        if self.use_bandit:
+            strategy_names = ['perlin_warp', 'color_shift', 'swirl', 'organic_mix',
+                             'kaleidoscope', 'spectral_shift', 'smooth_noise',
+                             'geometric', 'photometric', 'gradient_blend']
+            bandit_algorithm = Config.instance.get('bandit_algorithm', 'ucb')
+            bandit_window_size = Config.instance.get('bandit_window_size', 5)
+
+            self.bandit = MutationStrategyBandit(strategy_names,
+                                                 algorithm=bandit_algorithm,
+                                                 window_size=bandit_window_size)
+            print(f"Multi-Armed Bandit ENABLED")
+            print(f"  Algorithm: {bandit_algorithm.upper()}")
+            print(f"  Strategies: {len(strategy_names)}")
+            print(f"  Window size: {bandit_window_size}")
+            print()
+
+        # Check for existing generations to resume from
+        last_complete_gen, original_gen_target = self._find_last_completed_generation(directory, generations, save_mode)
+        start_generation = 0
+        population = None
+
+        # Store original_gen_target for use in predict_and_create_proxy_dataset
+        self._filename_gen_target = original_gen_target
+
+        if last_complete_gen >= 0:
+            print(f"Found existing generations on disk (0 to {last_complete_gen})")
+            if original_gen_target != generations:
+                print(f"   (Files were saved with target={original_gen_target}, current target={generations})")
+
+            if last_complete_gen >= generations - 1:
+                print(f"All {generations} generations already complete!")
+                file_path = f"{directory}/Toward_proxy_dataset_confidence_{original_gen_target}_batch_{generations - 1}"
+                population = load_population_from_disk(file_path, save_mode=save_mode, use_gpu=use_gpu)
+                return population
+
+            start_generation = last_complete_gen
+            print(f"Resuming from generation {start_generation} (will create generation {start_generation + 1} and beyond)")
+
+            file_path = f"{directory}/Toward_proxy_dataset_confidence_{original_gen_target}_batch_{last_complete_gen}"
+            population = load_population_from_disk(file_path, save_mode=save_mode, use_gpu=use_gpu)
+
+            if population is not None:
+                print(f"  Loaded generation {last_complete_gen}: {len(population)} samples")
+
+                if not self.num_classes_inferred:
+                    self.num_of_classes = population[0][1].shape[1]
+                    self.num_classes_inferred = True
+                    print(f"  Inferred number of classes: {self.num_of_classes}")
+                    if self.enable_multipath and self.generation_memory.num_classes == 0:
+                        self.generation_memory.num_classes = self.num_of_classes
+            else:
+                print(f"  Warning: Failed to load generation {last_complete_gen}, starting from scratch")
+                start_generation = 0
+                last_complete_gen = -1
+                original_gen_target = generations
+
+        # Generate initial population only if we don't have one
+        if population is None:
+            population = self.generate_population(population_size, generations)
+
+        # CRITICAL: If using disk-backed mode, clear the population from memory
+        if use_disk_population and not keep_population_in_ram:
+            print("Disk-backed mode: Clearing population from memory (saved on disk)")
+            del population
+            population = None
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            print("  Memory cleared. Will reload from disk when needed.\n")
+
+        for generation in range(start_generation, generations):
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            start_time = time.time()
+
+            # CRITICAL: Load population from disk if using disk-backed mode
+            if use_disk_population and not keep_population_in_ram:
+                file_path = f"{directory}/Toward_proxy_dataset_confidence_{original_gen_target}_batch_{generation}"
+                print(f"Loading generation {generation} from disk...")
+                population = load_population_from_disk(file_path, save_mode=save_mode, use_gpu=use_gpu)
+
+                if population is None:
+                    print(f"ERROR: Could not load generation {generation} from disk!")
+                    break
+                print(f"  Loaded {len(population)} samples to {storage_strategy.split('(')[0].strip()}")
+
+                if not self.num_classes_inferred:
+                    self.num_of_classes = population[0][1].shape[1]
+                    self.num_classes_inferred = True
+                    print(f"Inferred number of classes from loaded population: {self.num_of_classes}")
+                    if self.enable_multipath and self.generation_memory.num_classes == 0:
+                        self.generation_memory.num_classes = self.num_of_classes
+                        print(f"Synced num_classes={self.num_of_classes} to GenerationMemory")
+
+            # Calculate fitness
+            class_balance_weight = Config.instance.get('class_balance_weight', 0.5)
+            fitnesses, predicted_classes = diversity_fitness(
+                population, epsilon, archive=self.archive if len(self.archive) > 0 else None,
+                diversity_weight=diversity_weight, novelty_weight=novelty_weight,
+                class_balance_weight=class_balance_weight
+            )
+
+            fitness_avg = np.mean(fitnesses)
+            self.avg_fitness.append(fitness_avg)
+
+            class_counts = defaultdict(int)
+            for pred_class in predicted_classes:
+                class_counts[pred_class] += 1
+            self.class_coverage_history.append(dict(class_counts))
+
+            # CRITICAL: Detect class dominance BEFORE recording generation
+            dominance_info = self.generation_memory.detect_class_dominance(generation, population)
+
+            # Record generation in memory brain
+            file_path = f"{directory}/Toward_proxy_dataset_confidence_{generations}_batch_{generation}"
+            self.generation_memory.record_generation(generation, population, fitnesses, file_path)
+
+            # Update bandit rewards based on previous generation's strategy performance
+            if self.use_bandit and generation > 0 and len(self.strategy_sample_map_history) > 0:
+                prev_strategy_map = self.strategy_sample_map_history[-1]
+                predictions_tensor = torch.cat([ind[1] for ind in population])
+                current_pop_size = len(population)
+
+                for strategy_name, sample_indices in prev_strategy_map.items():
+                    if len(sample_indices) == 0:
+                        continue
+
+                    valid_indices = [idx for idx in sample_indices if idx < current_pop_size]
+                    if len(valid_indices) == 0:
+                        continue
+                    valid_indices = np.array(valid_indices)
+
+                    strategy_predictions = predictions_tensor[valid_indices]
+                    strategy_pred_classes = predicted_classes[valid_indices]
+
+                    self.bandit.update_rewards(
+                        strategy_name=strategy_name,
+                        samples_generated=len(valid_indices),
+                        victim_predictions=strategy_predictions,
+                        predicted_classes=strategy_pred_classes,
+                        generation=generation,
+                        class_distribution=class_counts
+                    )
+
+            if generation >= 3:
+                print(f"\nGen {generation} Dominance Check: {dominance_info['reason']}")
+                print(f"   Should inject: {dominance_info['should_inject']}")
+
+            # Use multi-stage selection
+            top_k_population, top_k_fitnesses = multi_stage_selection(population, fitnesses, predicted_classes, k, self.num_of_classes)
+
+            # Multi-path exploration: Inject historical samples if needed
+            if dominance_info['should_inject']:
+                print(f"\nMulti-path injection triggered at generation {generation}")
+                print(f"   Reason: {dominance_info['reason']}")
+                print(f"   Underrepresented classes: {dominance_info['missing_classes'][:10]}...")
+
+                # DYNAMIC INJECTION RATIO
+                base_ratio = self.generation_memory.injection_ratio
+                over_representation = dominance_info['over_representation']
+                dominance_scale = min(2.0, (over_representation - 3.0) / 3.0)
+                dynamic_ratio = min(0.80, base_ratio * (1.0 + dominance_scale))
+
+                num_to_inject = int(k * dynamic_ratio)
+                print(f"   Base injection ratio: {base_ratio:.0%}, Dynamic ratio: {dynamic_ratio:.0%} (dominance: {over_representation:.1f}x)")
+                print(f"   Attempting to inject {num_to_inject} samples from {len(dominance_info['missing_classes'])} underrepresented classes")
+                historical_samples = self.generation_memory.get_historical_samples_for_injection(
+                    target_classes=dominance_info['missing_classes'],
+                    num_samples=num_to_inject
+                )
+
+                if historical_samples is not None and len(historical_samples) > 0:
+                    print(f"   Successfully loaded {len(historical_samples)} historical samples")
+
+                    top_k_predictions = torch.cat([item[1] for item in top_k_population], dim=0)
+                    top_k_classes = torch.argmax(top_k_predictions, dim=1).cpu().numpy()
+                    dominant_class_ids = set(dominance_info['dominant_classes'])
+
+                    top_k_with_info = [(top_k_population[i], top_k_fitnesses[i], top_k_classes[i]) for i in range(len(top_k_population))]
+
+                    dominant_samples = [(s, f, c) for s, f, c in top_k_with_info if c in dominant_class_ids]
+                    other_samples = [(s, f, c) for s, f, c in top_k_with_info if c not in dominant_class_ids]
+
+                    dominant_samples.sort(key=lambda x: x[1], reverse=True)
+                    other_samples.sort(key=lambda x: x[1])
+
+                    other_class_counts = defaultdict(int)
+                    for _, _, c in other_samples:
+                        other_class_counts[c] += 1
+
+                    if len(other_class_counts) > 0:
+                        other_counts_list = sorted(other_class_counts.values())
+                        median_other_count = other_counts_list[len(other_counts_list) // 2]
+                        target_per_dominant_class = int(median_other_count * 1.2)
+                    else:
+                        target_per_dominant_class = max(1, len(top_k_with_info) // self.num_of_classes)
+
+                    dominant_class_counts = defaultdict(int)
+                    for _, _, c in dominant_samples:
+                        dominant_class_counts[c] += 1
+
+                    total_excess = 0
+                    excess_per_class = {}
+                    for class_id, count in dominant_class_counts.items():
+                        excess = max(0, count - target_per_dominant_class)
+                        excess_per_class[class_id] = excess
+                        total_excess += excess
+
+                    print(f"   Dominant class rebalancing:")
+                    print(f"      Target per dominant class: {target_per_dominant_class}")
+                    for class_id, count in sorted(dominant_class_counts.items(), key=lambda x: x[1], reverse=True)[:5]:
+                        excess = excess_per_class[class_id]
+                        print(f"      Class {class_id}: {count} samples -> remove {excess} (keep {count - excess})")
+
+                    dominant_to_remove = total_excess
+                    num_actual_inject = min(len(historical_samples), num_to_inject, dominant_to_remove)
+
+                    removal_per_class = defaultdict(int)
+                    dominant_by_class = defaultdict(list)
+                    for s, f, c in dominant_samples:
+                        dominant_by_class[c].append((s, f, c))
+
+                    for class_id in dominant_by_class:
+                        dominant_by_class[class_id].sort(key=lambda x: x[1])
+
+                    kept_dominant_samples = []
+                    for class_id, samples in dominant_by_class.items():
+                        kept = samples[:target_per_dominant_class]
+                        removed = len(samples) - len(kept)
+                        removal_per_class[class_id] = removed
+                        kept_dominant_samples.extend([s for s, f, c in kept])
+
+                    kept_samples = kept_dominant_samples + [s for s, f, c in other_samples]
+
+                    # Mutate injected samples
+                    num_available = len(historical_samples)
+                    if num_available < num_actual_inject:
+                        num_cycles = (num_actual_inject + num_available - 1) // num_available
+                        print(f"   Augmenting {num_available} historical samples into {num_actual_inject} variations ({num_cycles} cycles with different mutations)...")
+                    else:
+                        num_cycles = 1
+                        print(f"   Applying random mutations to {num_actual_inject} injected samples...")
+
+                    injected_samples = []
+                    mutation_strategies = ['perlin_warp', 'color_shift', 'swirl', 'organic_mix',
+                                          'kaleidoscope', 'spectral_shift', 'smooth_noise',
+                                          'geometric', 'photometric', 'gradient_blend']
+
+                    samples_created = 0
+                    cycle_num = 0
+                    while samples_created < num_actual_inject:
+                        cycle_num += 1
+                        random.shuffle(mutation_strategies)
+
+                        for input_tensor, prediction_tensor, fitness in historical_samples:
+                            if samples_created >= num_actual_inject:
+                                break
+
+                            mutated_input = input_tensor
+                            num_mutations = min(cycle_num, 3)
+                            for _ in range(num_mutations):
+                                mutated_input = self._apply_random_mutation(mutated_input, mutation_strategies)
+
+                            injected_samples.append((mutated_input, prediction_tensor))
+                            samples_created += 1
+
+                    top_k_population = kept_samples + injected_samples
+
+                    self.injection_count += 1
+                    self.total_injected_samples += samples_created
+
+                    if num_cycles > 1:
+                        print(f"   Injected {samples_created} samples (augmented from {num_available} historical originals, {num_cycles} mutation cycles)")
+                    else:
+                        print(f"   Injected {samples_created} historical samples")
+
+                    total_removed = sum(removal_per_class.values())
+                    if len(removal_per_class) > 0:
+                        removal_summary = ", ".join([f"Class {c}: {cnt}" for c, cnt in sorted(removal_per_class.items(), key=lambda x: x[1], reverse=True)[:5]])
+                        print(f"     -> Removed {total_removed} total from {len(removal_per_class)} dominant classes")
+                        print(f"     -> Breakdown: {removal_summary}")
+                        print(f"     -> New population size: {len(top_k_population)} (was {len(top_k_with_info)})")
+
+                    # Fill deficit to maintain population_size=k
+                    current_size = len(top_k_population)
+                    deficit = k - current_size
+                    if deficit > 0:
+                        print(f"   Population deficit detected: {current_size}/{k}")
+                        print(f"   Generating {deficit} additional mutated samples to maintain population_size...")
+
+                        parent_pool = [sample for sample, _ in top_k_population]
+                        device = parent_pool[0].device
+
+                        additional_samples = []
+                        for i in range(deficit):
+                            mutated_input = random.choice(parent_pool)
+                            num_mutations = random.randint(1, 2)
+                            for _ in range(num_mutations):
+                                mutated_input = self._apply_random_mutation(mutated_input, mutation_strategies)
+
+                            with torch.no_grad():
+                                mutated_batch = mutated_input.unsqueeze(0)
+                                prediction = self.model(mutated_batch)
+                                prediction_tensor = prediction.squeeze(0).detach()
+
+                            additional_samples.append((mutated_input, prediction_tensor))
+
+                        top_k_population.extend(additional_samples)
+                        print(f"   Added {deficit} mutated samples, new size: {len(top_k_population)}")
+
+                        del additional_samples, parent_pool
+
+                    del historical_samples, kept_samples, injected_samples, top_k_with_info, top_k_predictions, top_k_classes
+                    del dominant_samples, other_samples, removal_per_class, dominant_by_class, kept_dominant_samples
+                else:
+                    print(f"   Warning: No historical samples available for injection")
+
+            del fitnesses, top_k_fitnesses
+            gc.collect()
+
+            # Clear the full population from memory
+            storage_type = "GPU VRAM" if use_gpu and torch.cuda.is_available() else "CPU RAM"
+            print(f"  Clearing generation {generation} full population ({len(population)} samples) from {storage_type}, keeping top-{k}...")
+            del population
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            # Update archive
+            device = top_k_population[0][0].device if len(top_k_population) > 0 else self.device
+            best_images = [p[0].detach().to(device) for p in top_k_population[:100]]
+            self.archive.extend(best_images)
+            if len(self.archive) > self.archive_size:
+                self.archive = self.archive[-self.archive_size:]
+            del best_images
+
+            # Mutation: use bandit if enabled
+            if self.use_bandit:
+                n_offspring = population_size - len(top_k_population)
+                strategy_allocation = self.bandit.select_strategies(n_offspring, generation)
+
+                new_population, strategy_sample_map = adaptive_bandit_mutation(
+                    top_k_population, population_size, search_spread,
+                    generation, generations, strategy_allocation
+                )
+
+                self.strategy_sample_map_history.append(strategy_sample_map)
+
+                if generation > 0 and generation % 5 == 0:
+                    self.bandit.print_status(generation)
+            else:
+                new_population = improved_mutation(top_k_population, population_size, search_spread, generation)
+
+            # SAFETY CHECK: Ensure new_population is exactly population_size
+            actual_size = len(new_population)
+            if actual_size != population_size:
+                print(f"   WARNING: Mutation produced {actual_size} samples, expected {population_size}")
+
+                if actual_size < population_size:
+                    deficit = population_size - actual_size
+                    print(f"   Adding {deficit} samples via mutation to reach target size...")
+
+                    device = new_population[0].device if len(new_population) > 0 else self.device
+                    mutation_strategies = ['perlin_warp', 'color_shift', 'swirl', 'organic_mix',
+                                          'kaleidoscope', 'spectral_shift', 'smooth_noise',
+                                          'geometric', 'photometric', 'gradient_blend']
+
+                    for _ in range(deficit):
+                        parent = random.choice(new_population)
+                        mutated = self._apply_random_mutation(parent, mutation_strategies)
+                        new_population.append(mutated)
+
+                    print(f"   Population size corrected: {len(new_population)}")
+
+                elif actual_size > population_size:
+                    excess = actual_size - population_size
+                    print(f"   Removing {excess} excess samples...")
+                    new_population = new_population[:population_size]
+                    print(f"   Population size corrected: {len(new_population)}")
+
+            # Clear top_k after mutation
+            del top_k_population
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            # Generate new population
+            population = self.predict_and_create_proxy_dataset(new_population, generation + 1, generations)
+
+            del new_population
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            # Clear population from memory if using disk-backed mode
+            if use_disk_population and not keep_population_in_ram and generation < generations - 1:
+                print(f"Disk-backed mode: Clearing generation {generation + 1} from {storage_type} (saved on disk)")
+                del population
+                population = None
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+            # Print statistics
+            unique_classes = len(class_counts)
+            total_samples = sum(class_counts.values())
+            max_class = max(class_counts, key=class_counts.get) if class_counts else -1
+            max_class_pct = (class_counts[max_class] / total_samples * 100) if total_samples > 0 else 0
+            min_count = min(class_counts.values()) if class_counts else 0
+
+            finish_time = time.time()
+            print(f"Gen {generation}: Fitness={fitness_avg:.4f}, "
+                  f"Classes={unique_classes}/{self.num_of_classes} (max:{max_class_pct:.1f}%, min:{min_count}), "
+                  f"Archive={len(self.archive)}, Time={finish_time-start_time:.2f}s")
+
+            # Detailed class distribution statistics
+            if total_samples > 0:
+                # Calculate average/ideal percentage per class
+                ideal_pct = 100.0 / self.num_of_classes
+                print(f"  Class Distribution: ideal={ideal_pct:.2f}% per class")
+
+                # Get all class percentages (including 0 for missing classes)
+                class_pcts = {}
+                for cls in range(self.num_of_classes):
+                    count = class_counts.get(cls, 0)
+                    class_pcts[cls] = (count / total_samples) * 100
+
+                # Find classes with 0 representation
+                zero_classes = [cls for cls, pct in class_pcts.items() if pct == 0]
+                if zero_classes:
+                    print(f"  WARNING: {len(zero_classes)} classes with 0 representation: {zero_classes[:20]}{'...' if len(zero_classes) > 20 else ''}")
+
+                # Top 5 max percentages
+                sorted_by_pct = sorted(class_pcts.items(), key=lambda x: x[1], reverse=True)
+                top5 = sorted_by_pct[:5]
+                top5_str = ", ".join([f"cls{cls}:{pct:.2f}%" for cls, pct in top5])
+                print(f"  Top 5 classes: {top5_str}")
+
+                # Bottom 5 min percentages (excluding zeros for clarity, then show zeros separately)
+                non_zero_sorted = [(cls, pct) for cls, pct in sorted_by_pct if pct > 0]
+                if non_zero_sorted:
+                    bottom5 = non_zero_sorted[-5:][::-1]  # Reverse to show smallest first
+                    bottom5_str = ", ".join([f"cls{cls}:{pct:.2f}%" for cls, pct in bottom5])
+                    print(f"  Bottom 5 classes (non-zero): {bottom5_str}")
+
+            if self.enable_multipath and generation > 0 and generation % 10 == 0:
+                print(self.generation_memory.get_status_report(generation))
+
+        # Load final generation if needed
+        if use_disk_population and not keep_population_in_ram and population is None:
+            print("\nLoading final generation from disk for return...")
+            file_path = f"{directory}/Toward_proxy_dataset_confidence_{original_gen_target}_batch_{generations}"
+            population = load_population_from_disk(file_path, save_mode=save_mode, use_gpu=use_gpu)
+            if population is not None:
+                print(f"  Loaded final generation: {len(population)} samples")
+
+        # Final summary
+        if self.enable_multipath:
+            print(f"\n{'='*80}")
+            print(f"MULTI-PATH EXPLORATION SUMMARY")
+            print(f"{'='*80}")
+            print(f"Total historical injections: {self.injection_count}")
+            print(f"Total samples injected: {self.total_injected_samples}")
+            print(f"Classes discovered: {len(self.generation_memory.class_last_seen)}/{self.num_of_classes}")
+            print(self.generation_memory.get_status_report(generations))
+
+        return population
+
+# ============================================
+# MAIN EXECUTION
+# ============================================
+
+if __name__ == "__main__":
+    # For CIFAR-100, we load the pretrained WideResNet model from saved checkpoint
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        gc.collect()
+        print(f"GPU Memory before loading: {torch.cuda.memory_allocated()/1e9:.2f} GB")
+
+    print("Loading victim model (WideResNet for CIFAR-100 from saved checkpoint)...")
+    victim_model = WideResNetCIFAR100Victim(CIFAR100_MODEL_PATH, NUM_CLASSES)
+
+    victim_model.to(device)
+    victim_model.eval()
+
+    print(f"Model: WideResNet pretrained on CIFAR-100")
+    print(f"Model path: {CIFAR100_MODEL_PATH}")
+    print(f"Image size: {IMAGE_SIZE}x{IMAGE_SIZE} (native CIFAR resolution)")
+    print(f"Number of classes: {NUM_CLASSES}")
+    print(f"Normalization: CIFAR-100 (mean=[0.5071,0.4867,0.4408], std=[0.2675,0.2565,0.2761])")
+
+    config = Config.instance
+    k = config["k"]
+    epsilon = config["epsilon"]
+    population_size = config["population_size"]
+    generations = config["generations"]
+    search_spread = config["search_spread"]
+
+    print("\n" + "="*60)
+    print("STARTING IMAGE GENERATION - CIFAR-100 (Multi-Armed Bandit + Psychedelic)")
+    print("="*60)
+    print(f"Population size: {population_size}")
+    print(f"Selection size (k): {k}")
+    print(f"Generations: {generations}")
+    print(f"Search spread: {search_spread}")
+    print(f"Epsilon: {epsilon}")
+    print("="*60 + "\n")
+
+    diversity_weight = config.get("diversity_weight", 0.3)
+    novelty_weight = config.get("novelty_weight", 0.2)
+    class_balance_weight = config.get("class_balance_weight", 0.5)
+    use_bandit = config.get("use_bandit", False)
+    enable_multipath = config.get("enable_multipath", True)
+
+    print(f"Diversity weight: {diversity_weight}")
+    print(f"Novelty weight: {novelty_weight}")
+    print(f"Class balance weight: {class_balance_weight}")
+    print(f"Multi-Armed Bandit: {'ENABLED' if use_bandit else 'DISABLED'}")
+    if use_bandit:
+        bandit_algorithm = config.get("bandit_algorithm", "ucb")
+        print(f"  Bandit algorithm: {bandit_algorithm.upper()}")
+    print(f"Multi-path exploration: {'ENABLED' if enable_multipath else 'DISABLED'}")
+    if enable_multipath:
+        minimum_generation = config.get("multipath_minimum_generation", 3)
+        dominance_multiplier = config.get("multipath_dominance_multiplier", 3.0)
+        missing_threshold = config.get("multipath_missing_threshold", 5)
+        injection_ratio = config.get("multipath_injection_ratio", 0.10)
+        expected_pct = 100.0 / NUM_CLASSES
+        threshold_pct = expected_pct * dominance_multiplier
+        print(f"  Start checking from generation: {minimum_generation}")
+        print(f"  Dominance multiplier: {dominance_multiplier}x (triggers at {threshold_pct:.1f}%, expected is {expected_pct:.1f}%)")
+        print(f"  Missing class threshold: {missing_threshold} generations (class not seen for {missing_threshold}+ gens)")
+        print(f"  Injection ratio: {injection_ratio:.0%}")
+    print("="*60 + "\n")
+
+    # Number of classes will be inferred from prediction tensor shape
+    num_classes_param = 0
+
+    if enable_multipath:
+        print("Multi-path exploration: will infer class count from predictions")
+
+    ga = ImageGenerationGA(victim_model, num_classes_param, "CIFAR100_ViT_ImageNet",
+                          use_bandit=use_bandit, enable_multipath=enable_multipath)
+
+    print(f"Starting evolutionary algorithm...")
+    print(f"  Diversity weight: {diversity_weight}, Novelty weight: {novelty_weight}, Class balance weight: {class_balance_weight}")
+    print(f"  Number of classes: will be inferred from model output")
+
+    final_population = ga.run_genetic_algorithm(generations, k, epsilon, population_size, search_spread,
+                                                diversity_weight=diversity_weight, novelty_weight=novelty_weight)
+
+    print(f"\nTotal queries: {ga.query_counter}")
+
+    data_directory = config["data_directory"]
+
+    bandit_suffix = "_psychedelic_bandit" if use_bandit else ""
+    output_folder = f"{data_directory}/CIFAR100_ViT_ImageNet_{population_size}_k{k}_spread{search_spread}_div{diversity_weight}_nov{novelty_weight}_bal{class_balance_weight}{bandit_suffix}/{generations}_generations"
+
+    print("\n" + "="*60)
+    print("IMAGE GENERATION COMPLETE - CIFAR-100 (Multi-Armed Bandit + Psychedelic)")
+    print("="*60)
+    print(f"Generated {generations + 1} generations of images")
+    print(f"Output directory: {output_folder}")
+    print(f"Total queries to victim model: {ga.query_counter}")
+    print("="*60)

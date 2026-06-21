@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+
+# Logs
+*.log
+
+# Large artifacts — NEVER commit these (see ARTIFACTS.md for how to fetch them)
+*.npy
+*.npz
+*.pth
+*.pt
+*.ckpt
+*.state_dict
+*_state_dict
+bam_results/
+generations/
+checkpoints/
+
+# Data
+data/
+*.tar
+*.tar.gz
+*.zip
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
+
+# Internal working docs — kept local, not for the public repo
+/CLAUDE.md
+/REFACTOR_PLAN.md
+/UNIFIED_DESIGN.md
+# Paper manuscript & reviewer materials — kept local, not for the public repo
+/paper/paper_revision_16.tex
+/paper/references.bib
+/paper/revision_letter_5.docx
+
+# Bundled victim checkpoints (small, shipped for plug-and-play reproduction)
+# — force-included despite the weight-file rules above.
+!assets/
+!assets/checkpoints/
+!assets/checkpoints/**
